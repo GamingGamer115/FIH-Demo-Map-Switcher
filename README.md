@@ -1,6 +1,6 @@
 # Demo Map Switcher
 
-A mod for **Flipping Is Hard** that lets you load the official demo map and makes its cake ending actually work.
+A mod for **Flipping Is Hard** that lets you load the full and demo maps, and the cake ending works.
 
 ## Features
 
