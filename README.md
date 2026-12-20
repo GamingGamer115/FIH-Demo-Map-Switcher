@@ -51,10 +51,11 @@ All mod activity is written to `BepInEx\LogOutput.log` (in the game folder). Eac
 | `Counters:` | HUD counter trimming and counting. |
 | `GameDude:` | Challenge hooks and per-tick challenge state. |
 | `AchFix:` | Achievement unblocking. |
+| `Spatial:` | One-shot geometry dump of the kept challenge boxes when the map is trimmed. |
+| `Prox:` | ENTER / LEAVE events as you cross a kept box's watch volume. |
+| `Probe:` | Stale collider-bounds recovery: deferred re-reads (`FRESH` / `STILL STALE`) and the B1/B2/B3 re-sync steps. |
+| `RunEnd:` | End-of-run counters check: HUD totals, uncollected coins, uncompleted challenges. |
+
+`CakeFix`, `GameDudeFix`, `CounterProbe`, and `TotalFix` in the order line below are internal class names, not log tags — their output appears under the `EndCake:`, `GameDude:`, and `Counters:` tags.
 
 If you finish a clean winning run, these tags appear in this order: `CakeFix` → `GameDudeFix` → `CounterProbe` → `TotalFix` → `AchFix`.
-
-### Troubleshooting
-
-- **Nothing happens / the map doesn't load** — check that `Map` is set (or pick it in the overlay), and that you're on the New Game screen.
-- **The cake or fireworks don't play** — open `BepInEx\LogOutput.log`, scroll to the lines around the moment you reach the cake, and look for the `EndCake:` tag to see whether the win trigger fired.
