@@ -44,6 +44,33 @@ namespace DemoMapSwitcher
         }
     }
 
+    internal static class MapSelection
+    {
+        private static readonly MethodInfo CurrentSetter = typeof(EHS.StartGameManager)
+            .GetMethod("SetSelectedMap", new[] { typeof(MapSo), typeof(bool) });
+
+        private static readonly MethodInfo LegacySetter = typeof(EHS.StartGameManager)
+            .GetMethod("SetSelectedMap", new[] { typeof(MapSo) });
+
+        internal static void Apply(EHS.StartGameManager manager, MapSo map)
+        {
+            if (CurrentSetter != null)
+            {
+                // This map was resolved from the catalog, so it is available.
+                CurrentSetter.Invoke(manager, new object[] { map, false });
+                return;
+            }
+
+            if (LegacySetter != null)
+            {
+                LegacySetter.Invoke(manager, new object[] { map });
+                return;
+            }
+
+            throw new MissingMethodException(typeof(EHS.StartGameManager).FullName, "SetSelectedMap");
+        }
+    }
+
     public class Behaviour : MonoBehaviour
     {
         internal static bool Visible;
@@ -372,7 +399,7 @@ namespace DemoMapSwitcher
 
                 try
                 {
-                    smgm.SetSelectedMap(want);
+                    MapSelection.Apply(smgm, want);
                     Plugin.Logger.LogInfo("Resync: StartGameManager now on " + key + " (was " + curKey + ")");
                 }
                 catch (Exception e)
@@ -1013,7 +1040,7 @@ namespace DemoMapSwitcher
                 }
                 try
                 {
-                    smgm.SetSelectedMap(map);
+                    MapSelection.Apply(smgm, map);
                     Plugin.Logger.LogInfo("StartGameManager.SetSelectedMap(" + key + ") ok");
                 }
                 catch (Exception e)
