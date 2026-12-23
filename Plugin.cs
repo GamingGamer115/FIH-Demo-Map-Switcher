@@ -22,6 +22,8 @@ namespace DemoMapSwitcher
         internal static ManualLogSource Logger;
         internal static ConfigEntry<string> SelectedMap;
 
+        private Behaviour _behaviour;
+
         public override void Load()
         {
             Logger = Log;
@@ -35,7 +37,7 @@ namespace DemoMapSwitcher
             {
                 NativeMapPicker.Install();
                 ClassInjector.RegisterTypeInIl2Cpp<Behaviour>();
-                AddComponent<Behaviour>();
+                _behaviour = AddComponent<Behaviour>();
             }
             catch (Exception e)
             {
@@ -43,6 +45,110 @@ namespace DemoMapSwitcher
             }
 
             Logger.LogInfo(PluginName + " " + PluginVersion + " loaded.");
+        }
+
+        public override bool Unload()
+        {
+            bool success = true;
+            void Clean(Action cleanup)
+            {
+                try { cleanup(); }
+                catch (Exception e)
+                {
+                    success = false;
+                    Log.LogWarning($"Demo Map Switcher cleanup failed: {e}");
+                }
+            }
+
+            Clean(() =>
+            {
+                if (_behaviour == null) return;
+                _behaviour.enabled = false;
+                UnityEngine.Object.Destroy(_behaviour);
+                _behaviour = null;
+            });
+            Clean(NativeMapPicker.Remove);
+            Clean(NativeRow.Remove);
+            Clean(Clicks.Clear);
+            Clean(GameDudeFix.DetachManagerHooks);
+            Clean(() => success &= SceneChanges.Restore());
+            Clean(TotalFix.RefreshNativeHud);
+            Clean(AchFix.Release);
+            if (success) Log.LogInfo("Demo Map Switcher unloaded and restored its changes.");
+            return success;
+        }
+    }
+
+    // Keep the original value for each object and property the mod changes.
+    // Unity destroys scene objects on exit, so their snapshots can be discarded.
+    internal static class SceneChanges
+    {
+        private sealed class Change
+        {
+            internal UnityEngine.Object Owner;
+            internal string Property;
+            internal Action Restore;
+        }
+        private static readonly List<Change> Changes = new();
+        private static readonly HashSet<(int, string)> Recorded = new();
+
+        internal static void Remember<T>(UnityEngine.Object owner, string property,
+            Func<T> read, Action<T> write)
+        {
+            var key = (owner.GetInstanceID(), property);
+            if (Recorded.Contains(key)) return;
+
+            var original = read();
+            Changes.Add(new Change { Owner = owner, Property = property, Restore = () => write(original) });
+            Recorded.Add(key);
+        }
+
+        internal static void RememberTransform(Transform transform)
+        {
+            Remember(transform, nameof(Transform.localPosition), () => transform.localPosition,
+                value => transform.localPosition = value);
+            Remember(transform, nameof(Transform.localRotation), () => transform.localRotation,
+                value => transform.localRotation = value);
+            Remember(transform, nameof(Transform.localScale), () => transform.localScale,
+                value => transform.localScale = value);
+        }
+
+        internal static void SetActive(GameObject obj, bool active)
+        {
+            Remember(obj, nameof(GameObject.activeSelf), () => obj.activeSelf, obj.SetActive);
+            obj.SetActive(active);
+        }
+
+        internal static void DiscardDestroyed()
+        {
+            if (Changes.RemoveAll(change => change.Owner == null) == 0) return;
+
+            Recorded.Clear();
+            foreach (var change in Changes)
+                Recorded.Add((change.Owner.GetInstanceID(), change.Property));
+        }
+
+        internal static bool Restore()
+        {
+            bool success = true;
+            for (int i = Changes.Count - 1; i >= 0; i--)
+            {
+                var change = Changes[i];
+                try
+                {
+                    if (change.Owner != null) change.Restore();
+                }
+                catch (Exception e)
+                {
+                    success = false;
+                    Plugin.Logger.LogWarning($"Could not restore {change.Property}: {e.Message}");
+                }
+            }
+
+            Changes.Clear();
+            Recorded.Clear();
+            Physics.SyncTransforms();
+            return success;
         }
     }
 
@@ -55,6 +161,13 @@ namespace DemoMapSwitcher
             .GetMethod("SetSelectedMap", new[] { typeof(MapSo) });
 
         internal static void Apply(EHS.StartGameManager manager, MapSo map)
+        {
+            SceneChanges.Remember(manager, "selectedMap", manager.GetSelectedMap,
+                prior => SetMap(manager, prior));
+            SetMap(manager, map);
+        }
+
+        private static void SetMap(EHS.StartGameManager manager, MapSo map)
         {
             if (CurrentSetter != null)
             {
@@ -78,6 +191,23 @@ namespace DemoMapSwitcher
         private const string DemoMapKey = "OfficialMap_TrashlandsStoryDemo";
 
         internal static bool Installed { get; private set; }
+        private static Harmony _harmony;
+        private static EHS.MapSelectionPanel _panel;
+        private static readonly List<Il2CppSystem.Collections.Generic.List<MapSo>> AddedTo = new();
+
+        internal static void Remove()
+        {
+            _harmony?.UnpatchSelf();
+            if (_panel != null && _panel.spawnedButtons?.Count > 0) _panel.Close();
+            _panel = null;
+            _harmony = null;
+            Installed = false;
+
+            foreach (var maps in AddedTo)
+                for (int i = maps.Count - 1; i >= 0; i--)
+                    if (maps[i]?.PrimaryKey == DemoMapKey) maps.RemoveAt(i);
+            AddedTo.Clear();
+        }
 
         internal static void Install()
         {
@@ -93,6 +223,7 @@ namespace DemoMapSwitcher
             {
                 harmony.Patch(open, prefix: new HarmonyMethod(typeof(NativeMapPicker), nameof(AddDemoMap)));
                 harmony.Patch(picked, postfix: new HarmonyMethod(typeof(NativeMapPicker), nameof(RememberMap)));
+                _harmony = harmony;
                 Installed = true;
             }
             catch (Exception e)
@@ -102,7 +233,7 @@ namespace DemoMapSwitcher
             }
         }
 
-        private static void AddDemoMap(MapCatalog __0)
+        private static void AddDemoMap(EHS.MapSelectionPanel __instance, MapCatalog __0)
         {
             try
             {
@@ -114,6 +245,8 @@ namespace DemoMapSwitcher
                     if (maps[i]?.PrimaryKey == DemoMapKey) return;
 
                 maps.Add(demo);
+                _panel = __instance;
+                if (!AddedTo.Exists(list => list.Pointer == maps.Pointer)) AddedTo.Add(maps);
                 Plugin.Logger.LogInfo("Added The Trashlands (demo) to the game's map picker.");
             }
             catch (Exception e)
@@ -223,6 +356,7 @@ namespace DemoMapSwitcher
                 if (Time.time - _lastGameplay > 1f)
                 {
                     _lastGameplay = Time.time;
+                    SceneChanges.DiscardDestroyed();
                     CakeFix.Tick();
                     GameDudeFix.Tick();
                     CounterProbe.Tick();
@@ -1512,6 +1646,26 @@ namespace DemoMapSwitcher
             }
         }
 
+        internal static void Remove()
+        {
+            if (_dd != null)
+            {
+                _dd.Hide();
+                _dd.onValueChanged.RemoveAllListeners();
+            }
+            if (_clone != null)
+            {
+                _clone.SetActive(false);
+                UnityEngine.Object.Destroy(_clone);
+            }
+            if (_mapCard != null)
+            {
+                _mapCard.SetActive(false);
+                UnityEngine.Object.Destroy(_mapCard);
+            }
+            ResetState();
+        }
+
         private static void Fail(string why)
         {
             _failed = true;
@@ -2254,6 +2408,7 @@ namespace DemoMapSwitcher
                         string cleaned = CleanStory(s);
                         if (cleaned == s) continue;
                         string before = s;
+                        a.RememberText();
                         a.Set(cleaned);
                         if (now - _lastSweepLog > 5f)
                         {
@@ -2328,6 +2483,16 @@ namespace DemoMapSwitcher
                 try { if (tmp != null) r.Add(tmp.text); } catch { }
                 try { if (ugui != null) r.Add(ugui.text); } catch { }
                 return r.ToArray();
+            }
+
+            public void RememberText()
+            {
+                var tmpLabel = tmp;
+                var uiLabel = ugui;
+                if (tmpLabel != null)
+                    SceneChanges.Remember(tmpLabel, "text", () => tmpLabel.text, value => tmpLabel.text = value);
+                if (uiLabel != null)
+                    SceneChanges.Remember(uiLabel, "text", () => uiLabel.text, value => uiLabel.text = value);
             }
 
             public void Set(string v)
@@ -2618,6 +2783,7 @@ namespace DemoMapSwitcher
                         entry.orig = cr.position;
                         _shifts.Add(entry);
                     }
+                    SceneChanges.RememberTransform(cr);
                     cr.position = new Vector3(entry.orig.x, entry.orig.y - shift, entry.orig.z);
                 }
                 LogRelocate("manual");
@@ -3128,6 +3294,8 @@ namespace DemoMapSwitcher
             if (box != null)
             {
                 Vector3 s = t.lossyScale;
+                SceneChanges.Remember(box, "center", () => box.center, value => box.center = value);
+                SceneChanges.Remember(box, "size", () => box.size, value => box.size = value);
                 box.center = t.InverseTransformPoint(target.center);
                 box.size = new Vector3(
                     target.size.x / Mathf.Max(1e-5f, s.x),
@@ -3140,6 +3308,8 @@ namespace DemoMapSwitcher
             {
                 float r = Mathf.Min(target.extents.x,
                             Mathf.Min(target.extents.y, target.extents.z));
+                SceneChanges.Remember(sph, "center", () => sph.center, value => sph.center = value);
+                SceneChanges.Remember(sph, "radius", () => sph.radius, value => sph.radius = value);
                 sph.center = t.InverseTransformPoint(target.center);
                 sph.radius = r / Mathf.Max(1e-5f, t.lossyScale.x);
                 return true;
@@ -3149,6 +3319,9 @@ namespace DemoMapSwitcher
             {
                 float r = Mathf.Min(target.extents.x,
                             Mathf.Min(target.extents.y, target.extents.z));
+                SceneChanges.Remember(cap, "center", () => cap.center, value => cap.center = value);
+                SceneChanges.Remember(cap, "radius", () => cap.radius, value => cap.radius = value);
+                SceneChanges.Remember(cap, "height", () => cap.height, value => cap.height = value);
                 cap.center = t.InverseTransformPoint(target.center);
                 cap.radius = r / Mathf.Max(1e-5f, t.lossyScale.x);
                 cap.height = (2f * r) / Mathf.Max(1e-5f, t.lossyScale.y);
@@ -3162,6 +3335,7 @@ namespace DemoMapSwitcher
                 (cur.y > 1e-5f) ? target.size.y / cur.y : 1f,
                 (cur.z > 1e-5f) ? target.size.z / cur.z : 1f);
             Vector3 ls = t.localScale;
+            SceneChanges.RememberTransform(t);
             t.localScale = new Vector3(ls.x * sc.x, ls.y * sc.y, ls.z * sc.z);
             t.position = new Vector3(
                 target.center.x - offset.x * sc.x,
@@ -3363,7 +3537,7 @@ namespace DemoMapSwitcher
                     bool ok = false;
                     try
                     {
-                        go.SetActive(true);
+                        SceneChanges.SetActive(go, true);
                         ok = true;
                     }
                     catch { }
@@ -3862,9 +4036,9 @@ namespace DemoMapSwitcher
         // duplicate listeners if we re-subscribed), but detached and
         // re-attached when a NEW manager instance appears.
         private static EHS.Interactables.NpcChallengeManager _hookNm;
-        private static System.Action<EHS.Interactables.NpcChallengeController> _hookStarted;
-        private static System.Action<EHS.Interactables.NpcChallengeController, double, bool> _hookCompleted;
-        private static System.Action<EHS.Interactables.NpcChallengeController, EHS.Interactables.NpcChallengeEndReason> _hookCanceled;
+        private static UnityEngine.Events.UnityAction<EHS.Interactables.NpcChallengeController> _hookStarted;
+        private static UnityEngine.Events.UnityAction<EHS.Interactables.NpcChallengeController, double, bool> _hookCompleted;
+        private static UnityEngine.Events.UnityAction<EHS.Interactables.NpcChallengeController, EHS.Interactables.NpcChallengeEndReason> _hookCanceled;
 
         // v1.1.0: shared per-scene state reset. Previously duplicated 3x in
         // Tick (demo-unloaded / GameDude-gone / new-GameDude branches); the
@@ -3918,6 +4092,7 @@ namespace DemoMapSwitcher
                         Mathf.Abs(p.y - TargetPos.y) > PosTol ||
                         Mathf.Abs(p.z - TargetPos.z) > PosTol)
                     {
+                        SceneChanges.RememberTransform(_held);
                         _held.position = TargetPos;
                         Plugin.Logger.LogInfo("EndCake: NPC re-snapped (drift detected)");
                         if (_winCol != null) BoundsProbe.Enqueue(_winGo, _winCol, "npc-resnap");
@@ -3949,6 +4124,7 @@ namespace DemoMapSwitcher
                     " -> (" + TargetPos.x.ToString("F2") + ", " + TargetPos.y.ToString("F2") + ", " + TargetPos.z.ToString("F2") +
                     ") rotY " + TargetRotY.ToString("F2"));
 
+                SceneChanges.RememberTransform(_held);
                 _held.position = TargetPos;
                 _held.eulerAngles = new Vector3(_held.eulerAngles.x, TargetRotY, _held.eulerAngles.z);
                 _done = true;
@@ -4042,6 +4218,7 @@ namespace DemoMapSwitcher
                 {
                     try
                     {
+                        SceneChanges.RememberTransform(st);
                         st.position = eff;
                         Plugin.Logger.LogInfo("EndCake: star re-snapped (drift detected)");
                     }
@@ -4176,6 +4353,7 @@ namespace DemoMapSwitcher
 
             try
             {
+                SceneChanges.RememberTransform(bestT);
                 bestT.position = starPos;
                 _starDone = true;
                 // The star now sits AT StarTarget, so the effective target
@@ -4376,6 +4554,7 @@ namespace DemoMapSwitcher
                         BoundsProbe.Enqueue(wgo, wc, "win-guard-blocked");
                         return;
                     }
+                    SceneChanges.RememberTransform(wgo.transform);
                     wgo.transform.position = wgo.transform.position + delta;
                     Vector3 c1 = wc.bounds.center;
                     Plugin.Logger.LogInfo("EndCake: win trigger aligned to star c("
@@ -4392,7 +4571,7 @@ namespace DemoMapSwitcher
                 try { st = c.WinObjectTransform; } catch { }
                 if (st != null)
                 {
-                    try { st.position = starPos; } catch { }
+                    try { SceneChanges.RememberTransform(st); st.position = starPos; } catch { }
                 }
             }
             catch (Exception e)
@@ -4445,12 +4624,13 @@ namespace DemoMapSwitcher
             Vector3 delta = new Vector3(-dx, -dy, -dz);
             try
             {
+                SceneChanges.RememberTransform(wgo.transform);
                 wgo.transform.position = wgo.transform.position + delta;
                 Transform st = null;
                 try { st = _starCtrl.WinObjectTransform; } catch { }
                 if (st != null)
                 {
-                    try { st.position = starPos; } catch { }
+                    try { SceneChanges.RememberTransform(st); st.position = starPos; } catch { }
                 }
                 // v1.1.0: verify the move LANDED - a persistent failure
                 // would otherwise log "re-aligned" once per tick forever.
@@ -4498,24 +4678,41 @@ namespace DemoMapSwitcher
         // implicit delegate conversion to UnityEngine.Events.UnityAction
         // is the same proven pattern the menu code uses (System.Action
         // -> UnityAction on UnityEvent.AddListener).
+        internal static void DetachManagerHooks()
+        {
+            if (_hookNm != null)
+            {
+                try
+                {
+                    if (_hookStarted != null) _hookNm.remove_ChallengeStarted(_hookStarted);
+                }
+                finally
+                {
+                    try
+                    {
+                        if (_hookCompleted != null) _hookNm.remove_ChallengeCompleted(_hookCompleted);
+                    }
+                    finally
+                    {
+                        if (_hookCanceled != null) _hookNm.remove_ChallengeCanceled(_hookCanceled);
+                    }
+                }
+            }
+            _hookStarted = null;
+            _hookCompleted = null;
+            _hookCanceled = null;
+            _hookNm = null;
+        }
+
         private static void AttachManagerHooks(EHS.Interactables.NpcChallengeManager nm)
         {
             try
             {
-                if (ReferenceEquals(_hookNm, nm)) return; // already attached to this instance
+                if (_hookNm == nm) return;
+                DetachManagerHooks();
+                _hookNm = nm;
 
-                // First / new instance: detach from any old one first
-                // (best effort - the old instance may be destroyed).
-                if (_hookNm != null)
-                {
-                    try { if (_hookStarted != null) _hookNm.remove_ChallengeStarted(_hookStarted); } catch { }
-                    try { if (_hookCompleted != null) _hookNm.remove_ChallengeCompleted(_hookCompleted); } catch { }
-                    try { if (_hookCanceled != null) _hookNm.remove_ChallengeCanceled(_hookCanceled); } catch { }
-                    _hookStarted = null; _hookCompleted = null; _hookCanceled = null;
-                    _hookNm = null;
-                }
-
-                _hookStarted = (EHS.Interactables.NpcChallengeController c) =>
+                System.Action<EHS.Interactables.NpcChallengeController> started = c =>
                 {
                     try
                     {
@@ -4542,7 +4739,7 @@ namespace DemoMapSwitcher
                     }
                     catch { }
                 };
-                _hookCompleted = (EHS.Interactables.NpcChallengeController c, double time, bool flag) =>
+                System.Action<EHS.Interactables.NpcChallengeController, double, bool> completed = (c, time, flag) =>
                 {
                     try
                     {
@@ -4581,7 +4778,7 @@ namespace DemoMapSwitcher
                     }
                     catch { }
                 };
-                _hookCanceled = (EHS.Interactables.NpcChallengeController c, EHS.Interactables.NpcChallengeEndReason reason) =>
+                System.Action<EHS.Interactables.NpcChallengeController, EHS.Interactables.NpcChallengeEndReason> canceled = (c, reason) =>
                 {
                     try
                     {
@@ -4596,10 +4793,12 @@ namespace DemoMapSwitcher
                     catch { }
                 };
 
+                _hookStarted = started;
                 nm.add_ChallengeStarted(_hookStarted);
+                _hookCompleted = completed;
                 nm.add_ChallengeCompleted(_hookCompleted);
+                _hookCanceled = canceled;
                 nm.add_ChallengeCanceled(_hookCanceled);
-                _hookNm = nm;
             }
             catch (Exception e)
             {
@@ -4652,6 +4851,7 @@ namespace DemoMapSwitcher
                 if (!offPos && !offRot && !offScale) return;
                 try
                 {
+                    SceneChanges.RememberTransform(zt);
                     zt.position = snapPos;
                     zt.eulerAngles = ZoneRot;
                     zt.localScale = expScale;
@@ -4707,6 +4907,7 @@ namespace DemoMapSwitcher
             // (1.0 = original size).
             try
             {
+                SceneChanges.RememberTransform(t);
                 t.position = ZonePos;
                 t.eulerAngles = ZoneRot;
                 t.localScale = _zoneBaseScale * ZoneScale;
@@ -5071,9 +5272,13 @@ namespace DemoMapSwitcher
                 if (rb == null || rb.Length == 0) return false;
                 for (int i = 0; i < rb.Length; i++)
                 {
-                    rb[i].isKinematic = true;
-                    rb[i].velocity = UnityEngine.Vector3.zero;
-                    rb[i].angularVelocity = UnityEngine.Vector3.zero;
+                    var body = rb[i];
+                    SceneChanges.Remember(body, "velocity", () => body.velocity, value => body.velocity = value);
+                    SceneChanges.Remember(body, "angularVelocity", () => body.angularVelocity, value => body.angularVelocity = value);
+                    SceneChanges.Remember(body, "isKinematic", () => body.isKinematic, value => body.isKinematic = value);
+                    body.isKinematic = true;
+                    body.velocity = UnityEngine.Vector3.zero;
+                    body.angularVelocity = UnityEngine.Vector3.zero;
                 }
                 return true;
             }
@@ -5426,6 +5631,14 @@ namespace DemoMapSwitcher
             catch (Exception e) { Warn("tick", e); }
         }
 
+        internal static void Release()
+        {
+            if (!_setByUs) return;
+            var manager = GetManager();
+            if (manager != null) manager.SetBlockedByStreamerEffects(false);
+            _setByUs = false;
+        }
+
         // Gate = demo selected in config AND demo map actually loaded,
         // signalled by the demo-only GameEndZoneChecker end zone (the same
         // signal CakeFix uses). On the menus or the full map the gate is
@@ -5760,7 +5973,13 @@ namespace DemoMapSwitcher
                     + ", expected " + TargetCoins + " (not applied)");
                 return false;
             }
-            try { _coins.collectibleCoins = keep; }
+            try
+            {
+                var manager = _coins;
+                SceneChanges.Remember(manager, "collectibleCoins", () => manager.collectibleCoins,
+                    value => manager.collectibleCoins = value);
+                manager.collectibleCoins = keep;
+            }
             catch (Exception e) { Warn("coin assign: " + e.Message); return false; }
             // rev15: hide the trimmed coins so they can no longer be
             // picked up uncounted (the rev13/14 runs proved trimmed
@@ -5786,7 +6005,7 @@ namespace DemoMapSwitcher
                     if (kid != null && kid == id) keptNow = true;
                 }
                 if (keptNow) continue;
-                try { c.gameObject.SetActive(false); } catch { }
+                try { SceneChanges.SetActive(c.gameObject, false); } catch { }
                 Plugin.Logger.LogInfo("Counters: trimmed coin " + id + " hidden");
             }
             return true;
@@ -6001,7 +6220,13 @@ namespace DemoMapSwitcher
                 }
             }
             catch { }
-            try { _chall.challenges = keep; }
+            try
+            {
+                var manager = _chall;
+                SceneChanges.Remember(manager, "challenges", () => manager.challenges,
+                    value => manager.challenges = value);
+                manager.challenges = keep;
+            }
             catch (Exception e) { Warn("challenge assign: " + e.Message); return false; }
             Plugin.Logger.LogInfo("Counters: challenge trim applied (nearest " + TargetChallenges + " boxes"
                 + (starForced ? ", star forced in" : "") + gap + "): kept [" + kept + "] trimmed [" + trimmed + "]");
@@ -6066,7 +6291,7 @@ namespace DemoMapSwitcher
                     if (kid != null && kid == id) keptNow = true;
                 }
                 if (keptNow) continue;
-                try { c.gameObject.SetActive(false); } catch { }
+                try { SceneChanges.SetActive(c.gameObject, false); } catch { }
                 Plugin.Logger.LogInfo("Counters: trimmed challenge " + id + " hidden");
             }
             // rev15.2 Step A: spatial dump of the kept boxes (one-shot per
@@ -6139,6 +6364,14 @@ namespace DemoMapSwitcher
                 }
             }
             catch { }
+        }
+
+        internal static void RefreshNativeHud()
+        {
+            if (_coins != null)
+                _coins.collectibleCoinsCanvasController?.UpdateCoinText(_coins.CoinsCollected, _coins.TotalCoins);
+            if (_chall != null)
+                _chall.challengesCanvasController?.UpdateChallengeText(_chall.CompletedChallengesThisRun, _chall.TotalChallenges);
         }
 
         internal static void SyncHud()
