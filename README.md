@@ -1,12 +1,14 @@
 # Demo Map Switcher
 
-A mod for **Flipping Is Hard** that lets you load the full and demo maps, and the cake ending works.
+A mod for **Flipping Is Hard** that makes the **Trashlands (demo)** map fully playable — and stays completely inert on the full map.
 
 ## Features
 
-- **Map switch** — pick the map from an in-game overlay on the New Game screen, or set it directly in the config.
+- **Demo map card** — the game's own map picker gets a `Trashlands (demo)` card in the 2nd slot, right after Trashlands.
+- **Playable demo challenges** — the demo runs its 5 challenges, including **Ms. Elephant** and the star; trimmed extras are hidden so only the 5 counted boxes stay in the scene.
+- **Honest HUD** — the coin counter shows `x/10` (the demo's intended total) and the challenge counter shows `x/5`, counting up as you collect/complete them. All 13 coin objects stay in the scene.
 - **Cake ending fixed** — the star, win trigger, and stay-zone line up automatically, and the fireworks + cake celebration plays when you reach the end.
-- **HUD counters** — the challenge and coin counters show the demo's real totals and count up as you finish them.
+- **Full map untouched** — on the full Trashlands map the mod detects the scene is not the demo and does nothing.
 - **Cleans up on exit** — leaving a run resets the mod so your next run starts fresh.
 
 ## Install
@@ -17,7 +19,7 @@ A mod for **Flipping Is Hard** that lets you load the full and demo maps, and th
 3. (Optional) If you'd rather not pick the map in-game, set it in the config instead. Open `BepInEx\config\local.gaminggamer.demomapswitcher.cfg` in Notepad and set:
    Map setting
    Map = OfficialMap_TrashlandsStoryDemo
-Leave `Map` empty to use the default (non-demo) map.
+Set `Map` to a non-demo value (e.g. `OfficialMap_TrashlandsStory`) to make the mod do nothing at all.
 
 ## Config
 
@@ -25,19 +27,19 @@ Leave `Map` empty to use the default (non-demo) map.
 
 | Setting | Default | What it does |
 |---------|---------|--------------|
-| `Map` (under `Map setting`) | *(empty)* | Which map to load. Empty = the default (non-demo) map. |
+| `Map` (under `Map setting`) | `OfficialMap_TrashlandsStoryDemo` | Master switch for the demo fixes. Any value containing `demo` = enabled. Set it to a non-demo value (e.g. `OfficialMap_TrashlandsStory`) to make the mod do nothing at all. The game's map picker decides which map actually loads — this setting only switches the mod's demo fixes on/off. |
 
 ## Usage
 
 1. Launch the game.
-2. Load the demo map — either pick it in the in-game overlay on the New Game screen, or set `Map = OfficialMap_TrashlandsStoryDemo` in the config before launching.
-3. Play.
+2. Go to the map picker and pick the **`Trashlands (demo)`** card (2nd card, right after Trashlands).
+3. Play — finish the 5 challenges (including Ms. Elephant), grab the coins, reach the cake.
 
 ---
 
 ## Advanced / troubleshooting
 
-Everything below is for digging into what's happening under the hood. You don't need any of it to just play.
+Everything below is for digging into what's happening under the hood. You don't need any of this to just play.
 
 ### Where the log lives
 
@@ -47,10 +49,13 @@ All mod activity is written to `BepInEx\LogOutput.log` (in the game folder). Eac
 
 | Tag | What it covers |
 |-----|---------------|
+| `DemoCard:` | Injecting and positioning the `Trashlands (demo)` card in the native picker. |
+| `Gate:` | Demo-scene gate checks (open on the demo map, closed on the full map). |
 | `EndCake:` | Star swap, win-trigger alignment, zone snap, fireworks/cake activation, and cache resets. |
 | `Counters:` | HUD counter trimming and counting. |
 | `GameDude:` | Challenge hooks and per-tick challenge state. |
 | `AchFix:` | Achievement unblocking. |
+| `Diag:` | One-shot diagnostics: win move-test, collider parent chain, and the kept-challenge summary. |
 | `Spatial:` | One-shot geometry dump of the kept challenge boxes when the map is trimmed. |
 | `Prox:` | ENTER / LEAVE events as you cross a kept box's watch volume. |
 | `Probe:` | Stale collider-bounds recovery: deferred re-reads (`FRESH` / `STILL STALE`) and the B1/B2/B3 re-sync steps. |
