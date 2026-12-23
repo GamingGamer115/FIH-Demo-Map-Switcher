@@ -1201,6 +1201,27 @@ namespace DemoMapSwitcher
                 //     added. The native DIFFICULTY row is untouched.
                 NeutralizeInfoTriggers(clone.transform);
 
+                // The game uses this component to lock the third difficulty
+                // option (Insane). Remove it from the cloned item template
+                // so it cannot lock the third map option when the list opens.
+                var difficultyItems = clone.GetComponentsInChildren<EHS.DifficultyDropdownItem>(true);
+                foreach (var item in difficultyItems)
+                {
+                    item.enabled = false;
+                    UnityEngine.Object.Destroy(item);
+                }
+
+                // The map list owns its labels. Stop the cloned difficulty
+                // localizer from writing its options back into this dropdown.
+                var difficultyLabels = clone.GetComponentsInChildren<EHS.LocalizedDropdown>(true);
+                foreach (var labelsComponent in difficultyLabels)
+                {
+                    labelsComponent.enabled = false;
+                    UnityEngine.Object.Destroy(labelsComponent);
+                }
+
+                Plugin.Logger.LogInfo($"NativeRow: detached {difficultyItems.Length} difficulty item(s) and {difficultyLabels.Length} difficulty localizer(s)");
+
                 var keys = new List<string>();
                 var labels = new List<string>();
                 foreach (var r in rows)
