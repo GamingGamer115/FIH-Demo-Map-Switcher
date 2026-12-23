@@ -16,24 +16,33 @@ namespace DemoMapSwitcher
     {
         public const string PluginGuid = "local.gaminggamer.demomapswitcher";
         public const string PluginName = "Demo Map Switcher";
-        public const string PluginVersion = "1.1.0";
+        public const string PluginVersion = "1.2.0";
 
         internal static ManualLogSource Logger;
         internal static ConfigEntry<string> SelectedMap;
+
+        // rev15.7: tracked so Unload() can disable + destroy the ticking
+        // component (previously the AddComponent result was discarded).
+        private static Behaviour _behaviour;
 
         public override void Load()
         {
             Logger = Log;
 
-            // Empty string = sentinel: on first catalog read we pick the
-            // non-demo map and write it. Subsequent launches use the saved value.
-            SelectedMap = Config.Bind("Map setting", "Map", "",
-                "Primary key of the map to load. Empty = default (non-demo) map.");
+            // rev15.5: the mod no longer picks maps - the game's own new-game
+            // menu (with the injected "Trashlands (demo)" card) is the map
+            // menu. This key only gates the demo-map gameplay fixes
+            // (DemoGate.DemoSelected: key contains "demo"). Default = the
+            // demo key so a fresh install ships with the fixes enabled;
+            // their scene checks (Endcake anchor) keep them no-ops on the
+            // full game's maps.
+            SelectedMap = Config.Bind("Map setting", "Map", "OfficialMap_TrashlandsStoryDemo",
+                "Key containing 'demo' enables the demo-map gameplay fixes (scene-checked; no-ops on full maps).");
 
             try
             {
                 ClassInjector.RegisterTypeInIl2Cpp<Behaviour>();
-                AddComponent<Behaviour>();
+                _behaviour = AddComponent<Behaviour>();
             }
             catch (Exception e)
             {
@@ -42,19 +51,57 @@ namespace DemoMapSwitcher
 
             Logger.LogInfo(PluginName + " " + PluginVersion + " loaded.");
         }
+
+        // rev15.7: slim BepInEx-plugin Unload (pattern ported from PgoTracker
+        // PR #1). Runs when the game unloads this plugin (domain reload /
+        // quit). Every step is individually try/caught - one failure must
+        // never block the rest. We clean up exactly the state this plugin
+        // injected: the ticking Behaviour component, the demo card in the
+        // map catalog (and its CatalogChanged subscription), the ProxWatch
+        // box entries, and the Fireworks win latch. We do NOT restore any
+        // scene objects (no such patches exist in this mod).
+        public override bool Unload()
+        {
+            bool success = true;
+            void Clean(string what, System.Action step)
+            {
+                try
+                {
+                    step();
+                }
+                catch (Exception e)
+                {
+                    success = false;
+                    Logger.LogWarning("Unload: could not clean up " + what + ": " + e.Message);
+                }
+            }
+
+            Clean("behaviour component", () =>
+            {
+                if (_behaviour != null)
+                {
+                    try { _behaviour.enabled = false; } catch { }
+                    UnityEngine.Object.Destroy(_behaviour);
+                    _behaviour = null;
+                }
+            });
+            Clean("demo card", () => DemoCard.Remove());
+            Clean("proximity watch", () => ProxWatch.Reset());
+            Clean("fireworks win latch", () => Fireworks.ResetUnload());
+
+            if (success)
+            {
+                Logger.LogInfo(PluginName + " " + PluginVersion + " unloaded (cleanup complete).");
+            }
+            return success;
+        }
     }
 
     public class Behaviour : MonoBehaviour
     {
-        internal static bool Visible;
-        internal static bool DropdownOpen;
-        internal static int SelectedRow = -1;
 
-        private static float _lastDetect = -999f;
-        private static float _lastResync = -999f;
         private static float _lastGameplay = -999f; // 0.5.9: unconditional gameplay tick
-        private static bool _defaultPicked;
-        private static bool _wasNativeLive; // native row was driving the UI last tick
+        private static float _lastDemoCard = -999f; // rev15.4: keep the native picker's demo card
 
         public Behaviour(IntPtr ptr) : base(ptr)
         {
@@ -65,63 +112,6 @@ namespace DemoMapSwitcher
         {
             try
             {
-                if (Time.time - _lastDetect > 1f)
-                {
-                    _lastDetect = Time.time;
-                    Visible = DetectNewGameScreen();
-
-                    if (!Visible)
-                    {
-                        DropdownOpen = false;
-                        SelectedRow = -1;
-                    }
-                    else
-                    {
-                        // Refresh the projected START GAME / DIFFICULTY anchors;
-                        // while the settings column is hidden (no save slot
-                        // picked) the overlay stays out of the way.
-                        Overlay.RefreshAnchors();
-                        if (!Overlay.ColumnVisible())
-                        {
-                            DropdownOpen = false;
-                            SelectedRow = -1;
-                        }
-                        else
-                        {
-                            // Preferred UI: a clone of the game's own DIFFICULTY
-                            // row, relabelled "MAP", inserted directly below it
-                            // inside the native GAME SETTINGS column.
-                            if (!NativeRow.IsLive()) NativeRow.Ensure();
-                            if (NativeRow.IsLive())
-                            {
-                                DropdownOpen = false;
-                                SelectedRow = -1;
-                            }
-                        }
-
-                        // If the native row died while we were on screen, the
-                        // START GAME panel itself is being torn down (back to
-                        // the main menu). Detection (above) can stay stale-true
-                        // for up to 1s; drop Visible right now so the IMGUI
-                        // fallback can't flash over the main menu in that window.
-                        bool liveNow = NativeRow.IsLive();
-                        if (_wasNativeLive && !liveNow)
-                        {
-                            Visible = false;
-                            DropdownOpen = false;
-                            SelectedRow = -1;
-                        }
-                        _wasNativeLive = liveNow;
-
-                        if (!_defaultPicked &&
-                            (Plugin.SelectedMap.Value == "" ||
-                             IsPlaceholderKey(Plugin.SelectedMap.Value)))
-                        {
-                            PickDefaultMap();
-                        }
-                    }
-                }
-
                 // v1.1.0 rev8: fireworks trigger poll - per FRAME (above
                 // the 1 Hz block below) so IsInsideEndZone going true is
                 // caught before the game's end transition. No-op unless
@@ -139,6 +129,13 @@ namespace DemoMapSwitcher
                     GameDudeFix.Tick();
                     CounterProbe.Tick();
                     TotalFix.Tick();
+                    // rev16-diag: one-shot [DIAG] spatial dump on ANY
+                    // Trashlands scene (demo + full). After TotalFix so
+                    // the demo dump sees the post-trim set; before
+                    // ProxWatch so full-map watch arming (Reset+Capture)
+                    // happens before the first bounds test. No-op after
+                    // its latch fires; no-op in menus (no manager).
+                    Diag.Poll();
                     ProxWatch.Tick();
                     AchFix.Tick();
                     // v1.1.0 rev15.3: deferred bounds probe (no-op, zero
@@ -146,30 +143,15 @@ namespace DemoMapSwitcher
                     BoundsProbe.Tick();
                 }
 
-                if (!Visible) return;
-
-                Clicks.Dispatch();
-
-                // 0.4.3: keep the native START GAME labels free of "(Story)"
-                // (per-frame dirty check; a no-op unless the game re-set one).
-                NativeRow.SweepStory();
-
-                // Keep the new-game screen's own selection in step with ours:
-                // the game may reset StartGameManager.selectedMap after a
-                // catalog change, so re-assert once per second while visible.
-                if (Time.time - _lastResync > 1f)
+                // rev15.4: keep the native picker's "Trashlands (demo)" card
+                // present. Unconditional (like the gameplay ticks, NOT gated
+                // on the start screen) so a catalog rebuild re-injects it;
+                // zero output once the card is already in the menu list.
+                if (Time.time - _lastDemoCard > 1f)
                 {
-                    _lastResync = Time.time;
-                    ResyncStartGameManager();
-                    if (NativeRow.IsLive()) NativeRow.Sync();
+                    _lastDemoCard = Time.time;
+                    DemoCard.Tick();
                 }
-
-                try
-                {
-                    Cursor.lockState = CursorLockMode.None;
-                    Cursor.visible = true;
-                }
-                catch { }
             }
             catch (Exception e)
             {
@@ -177,2479 +159,15 @@ namespace DemoMapSwitcher
             }
         }
 
-        private void OnGUI()
-        {
-            if (!Visible) return;
-            if (NativeRow.IsLive()) return; // native clone is driving the UI; IMGUI fallback off
-            if (!Overlay.StillVisible()) return; // panel already gone (main menu); no flicker
-            var ev = Event.current;
-            if (ev == null || ev.type != EventType.Repaint) return;
-
-            Clicks.Begin();
-            try
-            {
-                Overlay.Draw();
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogError("Overlay: " + e);
-            }
-        }
-
-        // --- screen detection ---
-        // The START GAME screen's controller is EHS.StartGameManager.
-        // FindObjectOfType searches every loaded scene (the UI can live in a
-        // scene that isn't the "active" one) and only needs the concrete type -
-        // the generic GetComponentsInChildren<Component> scan throws in this
-        // IL2CPP image (instantiation not present) and was failing silently.
-        private static bool _lastDetected;
-
-        private static bool DetectNewGameScreen()
-        {
-            bool found = false;
-            try
-            {
-                found = UnityEngine.Object.FindObjectOfType<EHS.StartGameManager>(true) != null;
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("FindObjectOfType(StartGameManager): " + e.Message);
-            }
-
-            if (found != _lastDetected)
-            {
-                _lastDetected = found;
-                string sceneName = "?";
-                try { sceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name; } catch { }
-                Plugin.Logger.LogInfo("Screen detect: " +
-                    (found ? "START GAME screen found" : "not on START GAME screen") +
-                    " (active scene: " + sceneName + ")");
-            }
-            return found;
-        }
-
-        // --- default map selection ---
-
-        // "OfficialMap_Empty" etc. are placeholder entries in the catalog,
-        // not real maps. Treat them as unset so a persisted one gets re-picked.
-        private static bool IsPlaceholderKey(string key)
-        {
-            return key != null &&
-                   key.IndexOf("empty", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static bool IsDemoKey(string key)
-        {
-            return key != null &&
-                   key.IndexOf("demo", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        // In rows? (guards against a stale config value)
-        private static bool RowExists(IList<MapRow> rows, string key)
-        {
-            foreach (var r in rows)
-            {
-                if (r.Key == key) return true;
-            }
-            return false;
-        }
-
-        private static void PickDefaultMap()
-        {
-            var cat = Maps.GetCatalog();
-            if (cat == null) return;
-
-            var rows = Maps.GetAll(cat);
-            if (rows.Count == 0) return;
-
-            // The requirement is "default = the non-demo map", so a candidate
-            // key must exist in the catalog, not be a placeholder, and not
-            // be a demo variant.
-            bool Accept(string key)
-            {
-                if (string.IsNullOrEmpty(key)) return false;
-                if (IsPlaceholderKey(key) || IsDemoKey(key)) return false;
-                return RowExists(rows, key);
-            }
-
-            // Prefer the game's own defaults, in order:
-            //  1. BuildDefaultPrimaryKey - the key this build ships as default
-            //  2. DefaultMenuMap         - the menu's default map
-            //  3. First real entry of menuMaps (the game's non-demo list)
-            string chosen = null;
-
-            if (chosen == null)
-            {
-                string bd = null;
-                try { bd = cat.BuildDefaultPrimaryKey; } catch { }
-                if (Accept(bd)) chosen = bd;
-            }
-
-            if (chosen == null)
-            {
-                MapSo dmm = null;
-                try { dmm = cat.DefaultMenuMap; } catch { }
-                if (dmm != null)
-                {
-                    string k = null;
-                    try { k = dmm.PrimaryKey; } catch { }
-                    if (Accept(k)) chosen = k;
-                }
-            }
-
-            if (chosen == null)
-            {
-                try
-                {
-                    var menu = cat.menuMaps;
-                    if (menu != null)
-                    {
-                        foreach (var m in menu)
-                        {
-                            if (m == null) continue;
-                            string k = null;
-                            try { k = m.PrimaryKey; } catch { }
-                            if (Accept(k)) { chosen = k; break; }
-                        }
-                    }
-                }
-                catch (Exception e)
-                {
-                    Plugin.Logger.LogWarning("menuMaps: " + e.Message);
-                }
-            }
-
-            // Last resort: first catalog entry that is neither demo nor placeholder.
-            if (chosen == null)
-            {
-                foreach (var r in rows)
-                {
-                    if (Accept(r.Key)) { chosen = r.Key; break; }
-                }
-            }
-            if (chosen == null) chosen = rows[0].Key;
-
-            try
-            {
-                Plugin.SelectedMap.Value = chosen;
-                _defaultPicked = true;
-                Plugin.Logger.LogInfo("Default map selected: " + chosen);
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("Could not persist default map: " + e.Message);
-            }
-        }
-
-        // Re-assert our chosen map on StartGameManager if it drifted (the
-        // game resets its selection on catalog changes / menu init).
-        private static void ResyncStartGameManager()
-        {
-            try
-            {
-                var key = Plugin.SelectedMap.Value;
-                if (string.IsNullOrEmpty(key) || IsPlaceholderKey(key)) return;
-
-                var smgm = UnityEngine.Object.FindObjectOfType<EHS.StartGameManager>(true);
-                if (smgm == null) return;
-
-                MapSo cur = null;
-                try { cur = smgm.GetSelectedMap(); } catch { }
-                if (cur == null) return;
-
-                string curKey = null;
-                try { curKey = cur.PrimaryKey; } catch { }
-                if (curKey == key) return;
-
-                var cat = Maps.GetCatalog();
-                MapSo want = null;
-                if (cat != null)
-                {
-                    MapSo r = null;
-                    try { if (cat.TryResolve(key, out r)) want = r; } catch { }
-                }
-                if (want == null) return;
-
-                try
-                {
-                    smgm.SetSelectedMap(want);
-                    Plugin.Logger.LogInfo("Resync: StartGameManager now on " + key + " (was " + curKey + ")");
-                }
-                catch (Exception e)
-                {
-                    Plugin.Logger.LogWarning("Resync SetSelectedMap: " + e.Message);
-                }
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("Resync: " + e.Message);
-            }
-        }
     }
 
-    // --- native-input click registry (same pattern FIHNavigator proved works) ---
-
-    internal static class Clicks
-    {
-        private struct Hit
-        {
-            internal Rect rect;
-            internal Action action;
-        }
-
-        private static readonly List<Hit> _hits = new List<Hit>();
-
-        internal static void Begin() => _hits.Clear();
-        internal static void Clear() => _hits.Clear();
-
-        internal static void Register(Rect rect, Action action)
-        {
-            if (action == null) return;
-            _hits.Add(new Hit { rect = rect, action = action });
-        }
-
-        internal static bool Dispatch()
-        {
-            if (_hits.Count == 0) return false;
-            if (!Input.GetMouseButtonDown(0)) return false;
-
-            Vector2 mp = Input.mousePosition;
-            var pos = new Vector2(mp.x, Screen.height - mp.y);
-
-            for (int i = _hits.Count - 1; i >= 0; i--)
-            {
-                if (!_hits[i].rect.Contains(pos)) continue;
-                try { _hits[i].action(); }
-                catch (Exception ex) { Plugin.Logger.LogWarning("click: " + ex.Message); }
-                return true;
-            }
-            return false;
-        }
-    }
-
-    // --- colour gamma fix (this game renders IMGUI in linear space) ---
-
-    internal static class Ui
-    {
-        private const float Gamma = 1f / 2.2f;
-
-        internal static Color Fix(Color c)
-        {
-            return new Color(
-                Mathf.Pow(Mathf.Clamp01(c.r), Gamma),
-                Mathf.Pow(Mathf.Clamp01(c.g), Gamma),
-                Mathf.Pow(Mathf.Clamp01(c.b), Gamma),
-                Mathf.Clamp01(c.a));
-        }
-
-        internal static void Fill(Rect r, Color c)
-        {
-            GUI.color = Fix(c);
-            GUI.DrawTexture(r, Texture2D.whiteTexture);
-            GUI.color = Color.white;
-        }
-
-        internal static bool MouseOver(Rect r)
-        {
-            try
-            {
-                var mp = Input.mousePosition;
-                return r.Contains(new Vector2(mp.x, Screen.height - mp.y));
-            }
-            catch { return false; }
-        }
-    }
-
-    // --- "Map setting" overlay ---
-
-    internal static class Overlay
-    {
-        private static GUIStyle _heading;
-        private static GUIStyle _label;
-        private static GUIStyle _box;
-        private static GUIStyle _chev;
-        private static GUIStyle _row;
-        private static GUIStyle _rowSel;
-        private static GUIStyle _dim;
-
-        // Colours matched to the native START GAME settings column: white
-        // bold ALL-CAPS heading/labels, white dropdown box with black text
-        // and a dark chevron (same as DIFFICULTY / STEAM LOBBY MODE rows).
-        private static readonly Color BoxBg     = new Color(0.96f, 0.96f, 0.97f);
-        private static readonly Color BoxHover  = new Color(0.88f, 0.89f, 0.91f);
-        private static readonly Color BoxBorder = new Color(0.12f, 0.13f, 0.15f);
-        private static readonly Color ListBg    = new Color(0.09f, 0.10f, 0.13f, 0.97f);
-        private static readonly Color RowHover  = new Color(0.23f, 0.25f, 0.31f, 0.90f);
-        private static readonly Color White     = new Color(0.93f, 0.94f, 0.96f);
-        private static readonly Color Black     = new Color(0.10f, 0.11f, 0.13f);
-        private static readonly Color Dim       = new Color(0.62f, 0.65f, 0.70f);
-
-        private const int MaxRows = 8;
-
-        // --- anchors into the native column (refreshed at ~1 Hz by Behaviour) ---
-        //
-        // No hard-coded positions: the StartGameManager gives us its own START
-        // GAME button and DIFFICULTY dropdown, and we project those RectTransforms
-        // into IMGUI screen space. The "MAP SETTINGS" heading + "MAP" row sit in
-        // the free gap above the button, with the box/label geometry copied from
-        // the DIFFICULTY row so it reads as part of the native column.
-        private static EHS.StartGameManager _smgm;
-        private static bool _columnVisible;
-        private static Canvas _canvas;
-        private static Camera _canvasCam;
-        private static Vector3 _canvasPos;  // canvas root world position (screen centre for overlay)
-        private static Rect _btnRect;     // green START GAME button (screen space)
-        private static Rect _boxRect;     // DIFFICULTY dropdown box (screen space)
-        private static Rect _columnRect;  // settings column (screen space)
-        private static bool _logged;
-
-        internal static bool ColumnVisible()
-        {
-            return _columnVisible;
-        }
-
-        // Immediate liveness probe for the OnGUI gate. The cached _columnVisible
-        // can be stale for up to one second after the START GAME screen is gone
-        // (detection runs once per second in Behaviour.Update); without this
-        // check the IMGUI fallback would flash over the main menu in that
-        // window. Two cheap property reads per GUI frame when it runs.
-        internal static bool StillVisible()
-        {
-            if (!_columnVisible) return false;
-            try
-            {
-                var smgm = _smgm;
-                if (smgm == null) return false;
-                var dd = smgm.difficultyDropdown;
-                if (dd == null) return false;
-                if (!dd.gameObject.activeInHierarchy)
-                {
-                    _columnVisible = false;
-                    return false;
-                }
-            }
-            catch
-            {
-                return false;
-            }
-            return true;
-        }
-
-        private static bool OnScreen(Rect r)
-        {
-            return r.width > 0f && r.height > 0f &&
-                   r.x < Screen.width && r.y < Screen.height &&
-                   r.xMax > 0f && r.yMax > 0f;
-        }
-
-        private static Canvas FindCanvas(Transform t)
-        {
-            while (t != null)
-            {
-                try
-                {
-                    Canvas c = ((Component)t).GetComponent<Canvas>();
-                    if (c != null) return c;
-                }
-                catch { }
-                t = t.parent;
-            }
-            return null;
-        }
-
-        // First ancestor whose projected rect is clearly wider than the dropdown
-        // box = the settings column (or a full-width row inside it).
-        private static Rect FindColumn(Transform t, float boxW)
-        {
-            while (t != null)
-            {
-                var rt = t as RectTransform;
-                if (rt != null && boxW > 1f)
-                {
-                    Rect r = Project(rt);
-                    if (r.width >= boxW * 1.5f) return r;
-                }
-                t = t.parent;
-            }
-            return Rect.zero;
-        }
-
-        // RectTransform -> IMGUI screen space.
-        // For a ScreenSpaceOverlay canvas Unity guarantees 1 world unit = 1
-        // screen pixel. The canvas root sits at the screen centre, so a point
-        // in canvas-local space becomes a screen coordinate (y-up, bottom-left
-        // origin) by adding the canvas root's world position. This uses only
-        // core Transform APIs (no UIModule utility stubs).
-        internal static Rect Project(Transform t)
-        {
-            // Resolve defensively: in IL2CPP interop the object materialized for
-            // `transform` may be the base Transform type, in which case a direct
-            // cast can silently fail. GetComponent<> (the FindCanvas pattern) is
-            // the proven-safe route.
-            RectTransform rt = null;
-            try { rt = t as RectTransform; } catch { }
-            if (rt == null)
-            {
-                try { rt = ((Component)t).GetComponent<RectTransform>(); } catch { }
-            }
-            if (rt == null)
-            {
-                Diag("rt", "target transform could not be resolved as RectTransform");
-                return Rect.zero;
-            }
-
-            RectTransform crt = null;
-            try { crt = _canvas.transform as RectTransform; } catch { }
-            if (crt == null)
-            {
-                try { crt = ((Component)_canvas).GetComponent<RectTransform>(); } catch { }
-            }
-            if (crt == null)
-            {
-                Diag("crt", "canvas transform is not a RectTransform");
-                return Rect.zero;
-            }
-
-            Rect lr = rt.rect;
-            Vector2[] corners = {
-                new Vector2(lr.xMin, lr.yMin),
-                new Vector2(lr.xMax, lr.yMin),
-                new Vector2(lr.xMin, lr.yMax),
-                new Vector2(lr.xMax, lr.yMax),
-            };
-
-            float minX = float.MaxValue, minY = float.MaxValue;
-            float maxX = float.MinValue, maxY = float.MinValue;
-            for (int i = 0; i < 4; i++)
-            {
-                Vector3 w = rt.TransformPoint(new Vector3(corners[i].x, corners[i].y, 0f));
-                Vector2 sp;
-                if (_canvasCam == null)
-                {
-                    Vector3 cl = crt.InverseTransformPoint(w);
-                    sp = new Vector2(cl.x + _canvasPos.x, cl.y + _canvasPos.y);
-                }
-                else
-                {
-                    Vector3 s3 = _canvasCam.WorldToScreenPoint(w);
-                    if (s3.z <= 0f)
-                    {
-                        Diag("behind", "corner behind canvas camera");
-                        return Rect.zero;
-                    }
-                    sp = new Vector2(s3.x, s3.y);
-                }
-                if (sp.x < minX) minX = sp.x;
-                if (sp.x > maxX) maxX = sp.x;
-                if (sp.y < minY) minY = sp.y;
-                if (sp.y > maxY) maxY = sp.y;
-            }
-
-            // One-shot: log every stage of the first projection so we can see
-            // exactly where (if anywhere) values go to zero.
-            if (!_projLogged)
-            {
-                _projLogged = true;
-                Vector3 w0 = rt.TransformPoint(new Vector3(corners[0].x, corners[0].y, 0f));
-                Vector3 cl0 = crt.InverseTransformPoint(w0);
-                Plugin.Logger.LogWarning("Anchors [projdbg]: localRect=" + lr +
-                    " world0=" + w0 + " canvasLocal0=" + cl0 +
-                    " canvasPos=" + _canvasPos +
-                    " canvas=" + _canvas + " cam=" + _canvasCam);
-            }
-
-            return new Rect(minX, minY, maxX - minX, maxY - minY);
-        }
-
-        private static bool _projLogged = false;
-
-        // One-time diagnostics for each failure point (1 Hz caller, no spam).
-        private static readonly HashSet<string> _diagnosed = new HashSet<string>();
-
-        private static void Diag(string key, string msg)
-        {
-            if (_diagnosed.Add(key))
-            {
-                Plugin.Logger.LogWarning("Anchors [" + key + "]: " + msg);
-            }
-        }
-
-        // Called from Behaviour.Update at ~1 Hz while the START GAME screen is
-        // up. Finds the StartGameManager's start button + difficulty dropdown and
-        // projects their rects into IMGUI screen space.
-        internal static void RefreshAnchors()
-        {
-            try
-            {
-                EHS.StartGameManager smgm = _smgm;
-                if (smgm != null)
-                {
-                    smgm = null;
-                    _smgm = null;
-                }
-                if (smgm == null)
-                {
-                    try { smgm = UnityEngine.Object.FindObjectOfType<EHS.StartGameManager>(true); }
-                    catch { smgm = null; }
-                }
-                _smgm = smgm;
-                if (smgm == null) { _columnVisible = false; return; }
-
-                UnityEngine.UI.Button btn = null;
-                try { btn = smgm.gameStartBtn; }
-                catch (Exception e) { Diag("btnexc", e.Message); }
-                TMPro.TMP_Dropdown dd = null;
-                try { dd = smgm.difficultyDropdown; }
-                catch (Exception e) { Diag("ddexc", e.Message); }
-
-                if (btn == null || dd == null)
-                {
-                    _columnVisible = false;
-                    Diag("missing", "gameStartBtn=" + (btn != null) + " difficultyDropdown=" + (dd != null));
-                    return;
-                }
-
-                bool active = true;
-                try { active = dd.gameObject.activeInHierarchy; } catch { }
-                if (!active)
-                {
-                    _columnVisible = false;
-                    Diag("inactive", "difficulty dropdown not active in hierarchy");
-                    return;
-                }
-
-                Canvas canvas = FindCanvas(dd.transform);
-                if (canvas == null)
-                {
-                    _columnVisible = false;
-                    Diag("canvas", "no Canvas found on dropdown transform parents");
-                    return;
-                }
-
-                RenderMode rm = RenderMode.ScreenSpaceOverlay;
-                try { rm = canvas.renderMode; } catch { }
-                Camera cam = null;
-                if (rm != RenderMode.ScreenSpaceOverlay)
-                {
-                    try { cam = canvas.worldCamera; } catch { }
-                }
-                _canvas = canvas;
-                _canvasCam = cam;
-                try { _canvasPos = canvas.transform.position; }
-                catch { _canvasPos = new Vector3(Screen.width * 0.5f, Screen.height * 0.5f, 0f); }
-                if (Mathf.Approximately(_canvasPos.x, 0f) && Mathf.Approximately(_canvasPos.y, 0f))
-                {
-                    _canvasPos = new Vector3(Screen.width * 0.5f, Screen.height * 0.5f, 0f);
-                }
-
-                _btnRect = Project(btn.transform);
-                _boxRect = Project(dd.transform);
-
-                if (!OnScreen(_btnRect) || !OnScreen(_boxRect) ||
-                    _btnRect.height < 4f || _boxRect.height < 4f)
-                {
-                    _columnVisible = false;
-                    Diag("project", "rm=" + rm + " cam=" + (cam != null) +
-                        " btn=" + _btnRect + " box=" + _boxRect +
-                        " screen=" + Screen.width + "x" + Screen.height);
-                    return;
-                }
-
-                _columnRect = FindColumn(dd.transform, _boxRect.width);
-
-                // The START GAME button is centred in the column - recover the
-                // column from it if no wide ancestor was found.
-                if (_columnRect.width < 1f && _btnRect.width > 1f)
-                {
-                    float w = Mathf.Max(_btnRect.width * 2.2f, _boxRect.width * 1.8f);
-                    float cx = _btnRect.center.x;
-                    _columnRect = new Rect(cx - w * 0.5f, _boxRect.yMin, w, _boxRect.height);
-                }
-
-                _columnVisible = true;
-
-                if (!_logged)
-                {
-                    _logged = true;
-                    Plugin.Logger.LogInfo("Anchors: btn=" + _btnRect + " box=" + _boxRect +
-                        " col=" + _columnRect + " screen=" + Screen.width + "x" + Screen.height);
-                }
-            }
-            catch (Exception e)
-            {
-                _columnVisible = false;
-                Diag("ex", e.Message);
-            }
-        }
-
-        private static GUIStyle Style(int size, Color color, bool bold, TextAnchor anchor)
-        {
-            var st = new GUIStyle
-            {
-                fontSize = size,
-                alignment = anchor,
-                richText = false,
-                wordWrap = false,
-                fontStyle = bold ? FontStyle.Bold : FontStyle.Normal
-            };
-            st.normal.textColor = Ui.Fix(color);
-            return st;
-        }
-
-        private static void EnsureStyles()
-        {
-            if (_heading != null) return;
-            _heading = Style(15, White, true, TextAnchor.MiddleCenter);
-            _label   = Style(13, White, true, TextAnchor.MiddleLeft);
-            _box     = Style(13, Black, true, TextAnchor.MiddleLeft);
-            _chev    = Style(12, Black, false, TextAnchor.MiddleCenter);
-            _row     = Style(13, White, false, TextAnchor.MiddleLeft);
-            _rowSel  = Style(13, Black, true, TextAnchor.MiddleLeft);
-            _dim     = Style(12, Dim, false, TextAnchor.MiddleLeft);
-        }
-
-        internal static void Draw()
-        {
-            if (!ColumnVisible()) return;
-            EnsureStyles();
-
-            // Scale everything to screen size (~1.0 at 1080p).
-            float s = Mathf.Clamp(Screen.height / 1080f, 0.7f, 2.5f);
-            _heading.fontSize = Mathf.RoundToInt(15f * s);
-            _label.fontSize   = Mathf.RoundToInt(13f * s);
-            _box.fontSize     = Mathf.RoundToInt(13f * s);
-            _chev.fontSize    = Mathf.RoundToInt(12f * s);
-            _row.fontSize     = Mathf.RoundToInt(13f * s);
-            _rowSel.fontSize  = Mathf.RoundToInt(13f * s);
-            _dim.fontSize     = Mathf.RoundToInt(12f * s);
-
-            var cat = Maps.GetCatalog();
-            var rows = cat != null ? Maps.GetAll(cat) : new List<MapRow>();
-            int n = rows.Count;
-            if (n == 0) return;
-
-            // --- settings row: same x/width/height as the native DIFFICULTY
-            // box, sitting in the free gap directly above the START GAME
-            // button (IMGUI space: y grows upward) ---
-            float gap = 16f * s;
-            float rowH = Mathf.Max(16f * s, _boxRect.height);
-            float boxX = _boxRect.x;
-            float boxW = Mathf.Max(120f * s, _boxRect.width);
-            if (boxX + boxW > Screen.width - 4f) boxX = Screen.width - 4f - boxW;
-            if (boxX < 4f) boxX = 4f;
-            float boxY = _btnRect.yMin + gap;
-            var box = new Rect(boxX, boxY, boxW, rowH);
-
-            // "MAP" label at the left edge of the column, same row as the box.
-            bool haveCol = _columnRect.width > 1f;
-            float colX = haveCol ? _columnRect.x : (boxX - 140f * s);
-            float labelX = colX + 10f * s;
-            float labelW = Mathf.Max(30f * s, boxX - labelX - 8f * s);
-            var labelRect = new Rect(labelX, boxY, labelW, rowH);
-
-            // "MAP SETTINGS" heading centred on the column, just above the row.
-            float headH = 22f * s;
-            float headX = haveCol ? _columnRect.x : (boxX - 40f * s);
-            float headW = haveCol ? _columnRect.width : Mathf.Max(boxW, labelW);
-            var headRect = new Rect(headX, boxY + rowH + 6f * s, headW, headH);
-
-            // When the list is open, a full-screen backdrop closes it on any
-            // outside click. It is registered FIRST so the box and rows,
-            // registered afterwards, win the dispatch (last-registered wins).
-            if (Behaviour.DropdownOpen)
-            {
-                Clicks.Register(new Rect(0f, 0f, Screen.width, Screen.height), () =>
-                {
-                    Behaviour.DropdownOpen = false;
-                    Behaviour.SelectedRow = -1;
-                });
-            }
-
-            string currentKey = Plugin.SelectedMap.Value ?? "";
-            string currentLabel = "…";
-            foreach (var r in rows)
-            {
-                if (r.Key == currentKey) { currentLabel = r.Label; break; }
-            }
-
-            GUI.Label(headRect, "MAP SETTINGS", _heading);
-            GUI.Label(labelRect, "MAP", _label);
-
-            DrawNativeDropdown(box, currentLabel, s,
-                () =>
-                {
-                    Behaviour.DropdownOpen = !Behaviour.DropdownOpen;
-                    Behaviour.SelectedRow = -1;
-                });
-
-            // --- dropdown list: opens downward from the box, clamped into
-            // the column's x-range ---
-            if (Behaviour.DropdownOpen)
-            {
-                int shown = Mathf.Min(n, MaxRows);
-                float listRow = 30f * s;
-                float listPad = 4f * s;
-                float listW = Mathf.Max(boxW, 240f * s);
-                float listX = boxX;
-                if (haveCol)
-                {
-                    if (listX < _columnRect.x) listX = _columnRect.x;
-                    if (listX + listW > _columnRect.xMax) listX = _columnRect.xMax - listW;
-                }
-                float moreH = (n > MaxRows) ? 18f * s : 0f;
-                float listH = shown * listRow + listPad * 2f + moreH;
-                float listY = boxY - listH;              // opens downward
-                if (listY < 4f) listY = boxY + rowH;     // no room below: flip up
-                var listRect = new Rect(listX, listY, listW, listH);
-
-                Ui.Fill(listRect, ListBg);
-
-                float innerTop = listRect.yMax - listPad; // topmost inner edge
-                for (int i = 0; i < shown; i++)
-                {
-                    var r = rows[i];
-                    var rr = new Rect(listRect.x + listPad,
-                                      innerTop - (i + 1) * listRow,
-                                      listRect.width - listPad * 2f, listRow);
-
-                    bool selected = r.Key == currentKey;
-                    bool hover = Ui.MouseOver(rr);
-                    if (selected) Ui.Fill(rr, BoxBg);
-                    else if (hover) Ui.Fill(rr, RowHover);
-
-                    GUI.Label(new Rect(rr.x + 8f * s, rr.y, rr.width - 16f * s, rr.height),
-                              r.Label, selected ? _rowSel : _row);
-
-                    Clicks.Register(rr, () =>
-                    {
-                        string key = r.Key;
-                        ApplySelection(key);
-                        Behaviour.DropdownOpen = false;
-                        Behaviour.SelectedRow = -1;
-                    });
-                }
-
-                if (n > MaxRows)
-                {
-                    GUI.Label(new Rect(listRect.x + listPad,
-                                       innerTop - shown * listRow - moreH,
-                                       listRect.width - listPad * 2f, moreH),
-                              "… " + (n - MaxRows) + " more", _dim);
-                }
-            }
-        }
-
-        // Native GAME SETTINGS dropdown: white box, black bold text, dark chevron.
-        private static void DrawNativeDropdown(Rect r, string text, float s, Action action)
-        {
-            bool hover = Ui.MouseOver(r);
-            float pad = Mathf.Max(1f, 1f * s);
-            Ui.Fill(new Rect(r.x - pad, r.y - pad, r.width + pad * 2f, r.height + pad * 2f), BoxBorder);
-            Ui.Fill(r, hover ? BoxHover : BoxBg);
-            GUI.Label(new Rect(r.x + 8f * s, r.y, r.width - 34f * s, r.height), text, _box);
-            GUI.Label(new Rect(r.x + r.width - 28f * s, r.y, 22f * s, r.height), "▼", _chev);
-            Clicks.Register(r, action);
-        }
-
-        // --- apply a selection: TryActivate + reflect onto the new-game screen + persist ---
-        //
-        // The START GAME button reads its map from StartGameManager
-        // (GetSelectedMap / selectedMap), NOT from MapCatalog.ActiveMap -
-        // activating the catalog alone turned out to be insufficient, so we
-        // also push the resolved MapSo into StartGameManager.SetSelectedMap.
-        internal static void ApplySelection(string key)
-        {
-            MapSo map = null;
-            try
-            {
-                var cat = Maps.GetCatalog();
-                if (cat != null)
-                {
-                    bool ok = false;
-                    try { ok = cat.TryActivate(key); }
-                    catch (Exception e)
-                    {
-                        Plugin.Logger.LogWarning("TryActivate failed: " + e.Message);
-                    }
-                    Plugin.Logger.LogInfo("TryActivate(" + key + ") -> " + ok);
-
-                    MapSo resolved = null;
-                    try
-                    {
-                        if (cat.TryResolve(key, out resolved)) map = resolved;
-                    }
-                    catch (Exception e)
-                    {
-                        Plugin.Logger.LogWarning("TryResolve failed: " + e.Message);
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("ApplySelection: " + e.Message);
-            }
-
-            ReflectOnStartGameManager(key, map);
-
-            try { Plugin.SelectedMap.Value = key; }
-            catch { }
-        }
-
-        // Push our chosen MapSo into the game's own new-game screen.
-        private static void ReflectOnStartGameManager(string key, MapSo map)
-        {
-            try
-            {
-                var smgm = UnityEngine.Object.FindObjectOfType<EHS.StartGameManager>(true);
-                if (smgm == null)
-                {
-                    Plugin.Logger.LogWarning("StartGameManager not found; Start button keeps its own map");
-                    return;
-                }
-                if (map == null)
-                {
-                    Plugin.Logger.LogWarning("No MapSo resolved for " + key + "; StartGameManager not updated");
-                    return;
-                }
-                try
-                {
-                    smgm.SetSelectedMap(map);
-                    Plugin.Logger.LogInfo("StartGameManager.SetSelectedMap(" + key + ") ok");
-                }
-                catch (Exception e)
-                {
-                    Plugin.Logger.LogWarning("SetSelectedMap: " + e.Message);
-                }
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("ReflectOnStartGameManager: " + e.Message);
-            }
-        }
-    }
-
-    // --- native-column UI -------------------------------------------------
-    // Clone the game's OWN DIFFICULTY row (label + dropdown box) and insert
-    // it into the START GAME settings column, directly below the native
-    // DIFFICULTY row (inside the GAME SETTINGS section). Because the clone is
-    // the game's real UI, the font, colours, box and chevron are
-    // pixel-identical to native. The IMGUI overlay (Overlay.Draw) stays as a
-    // fallback: when the clone is live, Behaviour.Update and OnGUI both skip
-    // it (IsLive gate).
-    internal static class NativeRow
-    {
-        private static GameObject _clone;         // cloned DIFFICULTY row
-        private static Transform _row;            // the original DIFFICULTY row
-        private static Transform _startBtn;       // START GAME button (fallback anchor)
-        private static TMPro.TMP_Dropdown _dd;    // the clone's dropdown
-        private static List<string> _optionKeys;
-        private static List<string> _optionLabels; // map labels we put in the dropdown
-        private static AnyText _label;            // the clone's "MAP" label
-        private static bool _live;
-        private static bool _failed;
-        private static bool _built;
-        // --- placement bookkeeping (manual-shift fallback) ---
-        private struct ShiftEntry { public Transform t; public Vector3 orig; }
-        private static readonly List<ShiftEntry> _shifts = new List<ShiftEntry>();
-        private static float _naturalGap = -1f;   // spacing the game uses below the row
-        private static bool _relLogged;
-        // --- 0.4.3: the MAP card (own clone of the native difficulty card) and
-        //     the clone's inherited SelectableEffectsHintBox re-pointed at it ---
-        private static EHS.SelectableEffectsHintBox _hintBox;
-        private static GameObject _mapCard;
-        private static AnyText _cardTitle;
-        private static AnyText _cardDesc;
-        private static List<AnyText> _cardHidden = new List<AnyText>();
-        // --- 0.4.6: the save icons (diskette sprites) inherited in the card ---
-        private static List<UnityEngine.UI.Image> _cardIcons = new List<UnityEngine.UI.Image>();
-        // --- 0.5.0: the two static map-option description slots (word-wrapped) ---
-        private static AnyText _descMain;
-        private static AnyText _descDemo;
-        // --- 0.5.1: the two rows' name/symbol slots + row-2's container GO.
-        //     The game's panel refresh overwrites the row names with the
-        //     selected difficulty ("CHILL") and deactivates the Coming-Soon
-        //     row container - so all of these are re-asserted every Sync tick.
-        private static AnyText _nameMain;
-        private static AnyText _symMain;
-        private static AnyText _nameDemo;
-        private static AnyText _symDemo;
-        private static GameObject _row1GO;
-        private static GameObject _row2GO;
-        private static GameObject _row3GO;
-        // The native card keeps its TWO visible difficulty rows 136px apart:
-        // row1 at anchoredY 0, the lower row at anchoredY -136. The
-        // "ComingSoon" row is a hidden placeholder stacked on row1 (y=0).
-        // We park our demo map in the lower (-136) slot and hide row3.
-        private const float Row2AnchoredY = -136f;
-        // --- 0.4.3: the per-frame "(Story)" label sweep ---
-        private static Transform _screenRoot;
-        private static List<AnyText> _screenTexts;
-        private static float _lastSweepLog = -999f;
-        private static float _lastSweepRebuild = -999f;
-
-        internal static bool IsLive()
-        {
-            if (!_live) return false;
-            if (_clone == null) return false;
-            try { return _clone.activeInHierarchy; } catch { return false; }
-        }
-
-        internal static void Ensure()
-        {
-            if (_failed) return;
-            if (_built)
-            {
-                // The clone is gone entirely (the game's panel refresh may
-                // destroy stray objects) -> reset and rebuild it.
-                if (ObjectDead(_clone))
-                {
-                    Plugin.Logger.LogInfo("NativeRow: clone was destroyed by the game -> rebuilding");
-                    ResetState();
-                }
-                else return;
-            }
-            try
-            {
-                EHS.StartGameManager smgm = UnityEngine.Object.FindObjectOfType<EHS.StartGameManager>(true);
-                if (smgm == null) return; // panel not up yet; Behaviour retries next tick
-
-                TMPro.TMP_Dropdown ddOrig = null;
-                try { ddOrig = smgm.difficultyDropdown; } catch { }
-                if (ddOrig == null || ddOrig.gameObject == null) return; // panel still building
-
-                UnityEngine.UI.Button btn = null;
-                try { btn = smgm.gameStartBtn; } catch { }
-                if (btn == null) return; // panel still building
-                _startBtn = btn.transform;
-
-                Transform start = ddOrig.transform;
-                Transform row = FindRow(start);
-                if (row == null) { Fail("no row container"); return; }
-                _row = row;
-
-                // 0.4.3 (C): the sweep root = the screen's canvas; set as soon
-                // as the row is known so even the IMGUI fallback path can run
-                // the "(Story)" label sweep.
-                _screenRoot = FindScreenRoot(row);
-                if (_screenRoot != null)
-                    Plugin.Logger.LogInfo("NativeRow: story-sweep root = \"" + _screenRoot.name + "\"");
-                else
-                    Plugin.Logger.LogWarning("NativeRow: no canvas above the row -> story sweep off");
-
-                var cat = Maps.GetCatalog();
-                var rows = (cat != null) ? Maps.GetAll(cat) : new List<MapRow>();
-                if (rows.Count == 0) return; // map catalog not ready; retry next tick
-
-                // --- clone the DIFFICULTY row ---
-                GameObject clone = UnityEngine.Object.Instantiate<GameObject>(row.gameObject);
-                clone.name = "DemoMapSwitcher_MapRow";
-                clone.SetActive(true);
-                _clone = clone;
-
-                // --- rename the row label (content-based, recursive; TMP + UGUI).
-                //     The native "GAME SETTINGS" heading above the original row
-                //     stays untouched and serves both rows (shared section).
-                //     NOTE: the game's panel refresh reverts this (seen in the
-                //     log after a slot is selected), so Sync() re-asserts it. ---
-                int renLabel = RenameTexts(clone.transform, "DIFFICULTY", "MAP");
-                _label = FindRowLabel(clone.transform);
-                // Always dump the full text structure so the log tells us exactly
-                // what the visible label is (TMP_Text vs UI.Text, which node).
-                DumpTree(clone.transform, "clone");
-                // One-time structural dump of the settings column so placement
-                // issues are debuggable from the log alone.
-                DumpColumn(FindColumnParent(row, _startBtn));
-
-                // --- the clone's dropdown ---
-                _dd = GetTMPDropdown(clone.transform);
-                if (_dd == null) { Fail("no dropdown in clone"); return; }
-
-                // --- neutralize the difficulty description-card trigger (clone only).
-                //     The native DIFFICULTY row carries click wiring that opens the
-                //     game's difficulty info panel (StartGameManager.ShowGameInfo ->
-                //     extraInfoPanel); the clone inherits it and pops that card on
-                //     any MAP-row click. Disable the row's non-dropdown buttons and
-                //     GameInfoView components here; the dropdown's own original
-                //     onValueChanged listener is dropped below, just before ours is
-                //     added. The native DIFFICULTY row is untouched.
-                NeutralizeInfoTriggers(clone.transform);
-
-                var keys = new List<string>();
-                var labels = new List<string>();
-                foreach (var r in rows)
-                {
-                    keys.Add(r.Key);
-                    labels.Add(r.Label);
-                }
-                _optionKeys = keys;
-                _optionLabels = labels;
-
-                bool okOpts = true;
-                try { _dd.ClearOptions(); }
-                catch (Exception e) { okOpts = false; Plugin.Logger.LogWarning("NativeRow ClearOptions: " + e.Message); }
-                if (okOpts)
-                {
-                    try
-                    {
-                        var optLabels = new Il2CppSystem.Collections.Generic.List<string>();
-                        foreach (var s in labels) optLabels.Add(s);
-                        _dd.AddOptions(optLabels);
-                    }
-                    catch (Exception e) { okOpts = false; Plugin.Logger.LogWarning("NativeRow AddOptions: " + e.Message); }
-                }
-                if (!okOpts) { Fail("dropdown repopulate failed"); return; }
-
-                try
-                {
-                    // interop UnityAction<T> is a class, not a delegate: type the
-                    // callback as System.Action<int> and rely on the implicit
-                    // operator UnityAction<int>(System.Action<int>).
-                    System.Action<int> cb = (int i) =>
-                    {
-                        // Never map an index onto _optionKeys if the game has
-                        // reset this dropdown's options back to difficulty
-                        // entries: EnsureOptions re-asserts our map list; if it
-                        // can't, skip this selection and let Sync() fix it.
-                        if (!EnsureOptions()) return;
-                        if (i >= 0 && i < _optionKeys.Count) Overlay.ApplySelection(_optionKeys[i]);
-                    };
-                    try
-                    {
-                        // The clone's dropdown still carries the native row's
-                        // ORIGINAL onValueChanged listener (a UnityEvent that
-                        // points at the live StartGameManager) - it fires the
-                        // difficulty card on every MAP selection. At this point
-                        // only the game's listeners exist; ours is added right
-                        // after.
-                        _dd.onValueChanged.RemoveAllListeners();
-                    }
-                    catch (Exception e)
-                    {
-                        Plugin.Logger.LogWarning("NativeRow strip onValueChanged: " + e.Message);
-                    }
-                    _dd.onValueChanged.AddListener(cb);
-                }
-                catch (Exception e)
-                {
-                    Plugin.Logger.LogWarning("NativeRow: onValueChanged wire failed: " + e.Message);
-                }
-
-                int idx = FindIndexByKey(Plugin.SelectedMap.Value ?? "");
-                if (idx >= 0)
-                {
-                    try { _dd.SetValueWithoutNotify(idx); } catch { }
-                    try { _dd.RefreshShownValue(); } catch { }
-                }
-
-                Relocate(row, clone.transform);
-
-                // 0.4.3 (A+B): give the MAP row its OWN card. The clone
-                // inherited the native row's SelectableEffectsHintBox, which
-                // fades in the shared difficulty card panel - that is the card
-                // leak. Keep the component (its base wiring drives the fade),
-                // clone the card panel, re-point the box's private
-                // `hintCanvasGroup` at the clone, and fill MAP content.
-                // Runs after Relocate so the (MAP row - DIFFICULTY row) delta
-                // used to offset the card is already final.
-                SetupMapCard(row, clone.transform);
-
-                _live = true;
-                _built = true;
-                Plugin.Logger.LogInfo("NativeRow: built options=" + keys.Count +
-                    " renLabel=" + renLabel +
-                    " initial=" + (idx >= 0 ? idx.ToString() : "?"));
-            }
-            catch (Exception e)
-            {
-                Fail(e.Message);
-            }
-        }
-
-        internal static void Sync()
-        {
-            if (!IsLive()) return;
-            try
-            {
-                if (_dd == null || _optionKeys == null) return;
-
-                // (0) the game's slot-select panel refresh may repopulate the
-                //     clone's dropdown with difficulty entries; make sure our
-                //     map options are in place before anything reads `value`.
-                if (!EnsureOptions()) return;
-
-                int curVal;
-                try { curVal = _dd.value; } catch { return; }
-                string sel = Plugin.SelectedMap.Value ?? "";
-
-                // (1) the user moved the dropdown; the IL2CPP callback may not
-                //     have fired, so re-assert the selection from the value.
-                if (curVal >= 0 && curVal < _optionKeys.Count)
-                {
-                    string curKey = _optionKeys[curVal];
-                    if (curKey != sel) Overlay.ApplySelection(curKey);
-                }
-
-                // (2) keep the visible value in step with the persisted selection.
-                int idx = FindIndexByKey(sel);
-                if (idx >= 0)
-                {
-                    int now;
-                    try { now = _dd.value; } catch { now = -1; }
-                    if (idx != now)
-                    {
-                        try { _dd.SetValueWithoutNotify(idx); } catch { }
-                        try { _dd.RefreshShownValue(); } catch { }
-                    }
-                }
-
-                // (3) the game's panel refresh reverts our "MAP" label back to
-                //     "DIFFICULTY" (seen in the log after a slot is selected) -
-                //     re-assert it, and log once when that actually happens so
-                //     we can see the game's reset timing.
-                AssertLabel();
-
-                // (4) keep the MAP card's texts honest: title/description are
-                //     ours, the value slot follows the current selection
-                //     (write-only-on-change inside).
-                AssertCardContent();
-
-                // (5) keep the row in its slot: directly below the native
-                //     DIFFICULTY row (idempotent; a no-op while already placed).
-                if (_row != null && _clone != null) Relocate(_row, _clone.transform);
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("NativeRow.Sync: " + e.Message);
-            }
-        }
-
-        // Re-assert the clone's dropdown options if the game's panel refresh
-        // reverted them (slot-select already provably resets label + selection,
-        // and the options list was reverting to the difficulty entries too).
-        // Cheap in the common case: a count + per-entry comparison.
-        private static bool EnsureOptions()
-        {
-            if (_dd == null || _optionKeys == null || _optionLabels == null) return true;
-            if (_optionLabels.Count != _optionKeys.Count) return true; // inconsistent state; leave it
-            try
-            {
-                // `options` is List<TMP_Dropdown.OptionData>; each entry carries
-                // the visible label in its `text` field.
-                Il2CppSystem.Collections.Generic.List<TMPro.TMP_Dropdown.OptionData> cur = null;
-                try { cur = _dd.options; } catch { return true; }
-                bool same = cur != null && cur.Count == _optionLabels.Count;
-                if (same)
-                {
-                    for (int i = 0; i < cur.Count; i++)
-                    {
-                        string t = null;
-                        try { t = cur[i].text; } catch { t = null; }
-                        if (t != _optionLabels[i]) { same = false; break; }
-                    }
-                }
-                if (same) return true;
-
-                _dd.ClearOptions();
-                var optLabels = new Il2CppSystem.Collections.Generic.List<string>();
-                foreach (var s in _optionLabels) optLabels.Add(s);
-                _dd.AddOptions(optLabels);
-
-                int idx = FindIndexByKey(Plugin.SelectedMap.Value ?? "");
-                if (idx >= 0)
-                {
-                    try { _dd.SetValueWithoutNotify(idx); } catch { }
-                    try { _dd.RefreshShownValue(); } catch { }
-                }
-                Plugin.Logger.LogInfo("NativeRow: options were reset by the game -> re-asserted (" + _optionLabels.Count + " entries)");
-                return true;
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("NativeRow EnsureOptions: " + e.Message);
-                return false;
-            }
-        }
-
-        private static void AssertLabel()
-        {
-            bool alive = false;
-            try { alive = (_label.tmp != null) || (_label.ugui != null); } catch { }
-            if (!alive && _clone != null)
-            {
-                // the game may have replaced the component; re-look it up
-                _label = FindRowLabel(_clone.transform);
-                try { alive = (_label.tmp != null) || (_label.ugui != null); } catch { }
-            }
-            if (!alive) return;
-
-            string cur = null;
-            bool stale = false;
-            foreach (var s in _label.Values())
-            {
-                if (s == null) continue;
-                cur = s;
-                if (s.Trim() != "MAP") stale = true;
-                break;
-            }
-            if (!stale) return;
-            try
-            {
-                _label.Set("MAP");
-                Plugin.Logger.LogInfo("NativeRow: label re-asserted \"" + cur + "\" -> \"MAP\"");
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("NativeRow: label re-assert: " + e.Message);
-            }
-        }
-
-        private static void Fail(string why)
-        {
-            _failed = true;
-            _live = false;
-            // remove a partially built clone so a retry can't leak strays
-            try { if (_clone != null) UnityEngine.Object.Destroy(_clone); } catch { }
-            _clone = null;
-            _dd = null;
-            Plugin.Logger.LogWarning("NativeRow: build failed (" + why + ") -> IMGUI fallback");
-        }
-
-        // Clear everything a previous build cached so Ensure() can start over.
-        private static void ResetState()
-        {
-            _live = false;
-            _built = false;
-            _clone = null;
-            _dd = null;
-            _optionKeys = null;
-            _optionLabels = null;
-            _label = default(AnyText);
-            _row = null;
-            _shifts.Clear();
-            _naturalGap = -1f;
-            _relLogged = false;
-            _hintBox = null;
-            _mapCard = null;
-            _cardTitle = default(AnyText);
-            _cardDesc = default(AnyText);
-            _descMain = default(AnyText);
-            _descDemo = default(AnyText);
-            _nameMain = default(AnyText);
-            _symMain = default(AnyText);
-            _nameDemo = default(AnyText);
-            _symDemo = default(AnyText);
-            _row2GO = null;
-            _cardHidden.Clear();
-            _cardIcons.Clear();
-            _screenRoot = null;
-            _screenTexts = null;
-            _lastSweepLog = -999f;
-            _lastSweepRebuild = -999f;
-        }
-
-        // --- 0.4.3 (A): give the MAP row its own card -----------------------
-        // The clone inherited the native DIFFICULTY row's
-        // EHS.SelectableEffectsHintBox. Its base auto-resolves in Awake/
-        // OnEnable, and the box fades in its serialized `hintCanvasGroup`
-        // (the shared difficulty card panel) whenever the row is focused -
-        // that is the card leak. We keep the box (its base wiring drives the
-        // fade, and ResetEffects/Execute* are its public entry points), but
-        // re-point `hintCanvasGroup` at a private clone of the card panel
-        // that we fill with MAP content. If any step fails we disable the
-        // box instead, which also removes the leak.
-        private static void SetupMapCard(Transform row, Transform cloneRoot)
-        {
-            // (1) the box inherited by the clone (prefers an enabled one)
-            EHS.SelectableEffectsHintBox box = null;
-            try
-            {
-                var all = ((Component)cloneRoot).GetComponentsInChildren<EHS.SelectableEffectsHintBox>(true);
-                if (all != null)
-                {
-                    foreach (var b in all) { if (b != null && b.enabled) { box = b; break; } }
-                    if (box == null) foreach (var b in all) { if (b != null) { box = b; break; } }
-                }
-            }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: hint box find: " + e.Message); }
-
-            if (box == null)
-            {
-                Plugin.Logger.LogInfo("NativeRow: no SelectableEffectsHintBox on the clone -> nothing to re-point");
-                return;
-            }
-            _hintBox = box;
-            Plugin.Logger.LogInfo("NativeRow: hint box = \"" + box.gameObject.name + "\" enabled=" + box.enabled);
-
-            // (2) the box's hintCanvasGroup -> the shared native card panel.
-            //     0.4.3 looked it up with GetField and found nothing: in the
-            //     interop assembly this member is a PROPERTY (get_/set_
-            //     hintCanvasGroup accessors; verified by compile probe), so
-            //     direct access is the right handle. A field reflection
-            //     fallback stays in case the runtime type ever differs.
-            System.Reflection.FieldInfo fallbackField = null;
-            UnityEngine.CanvasGroup origCG = null;
-            try { origCG = box.hintCanvasGroup; }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: hintCanvasGroup property read: " + e.Message); }
-            if (origCG == null)
-            {
-                try
-                {
-                    fallbackField = box.GetType().GetField("hintCanvasGroup",
-                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                    if (fallbackField != null) origCG = fallbackField.GetValue(box) as UnityEngine.CanvasGroup;
-                }
-                catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: hintCanvasGroup field read: " + e.Message); }
-                if (origCG != null) Plugin.Logger.LogInfo("NativeRow: hintCanvasGroup read via field fallback \"" + fallbackField.Name + "\"");
-            }
-            if (origCG == null)
-            {
-                // Triage: dump the runtime property surface so the next
-                // failure round is diagnosable without a rebuild.
-                var sb = new System.Text.StringBuilder();
-                sb.Append("type=").Append(box.GetType().FullName ?? "?");
-                try
-                {
-                    foreach (var p in box.GetType().GetProperties(System.Reflection.BindingFlags.Public
-                        | System.Reflection.BindingFlags.NonPublic
-                        | System.Reflection.BindingFlags.Instance))
-                    { sb.Append(' ').Append(p.Name).Append(':').Append(p.PropertyType.Name); }
-                }
-                catch (Exception e) { sb.Append(" prop-dump-err: ").Append(e.Message); }
-                Plugin.Logger.LogWarning("NativeRow: hintCanvasGroup read failed: " + sb.ToString());
-                DisableHintBox("hintCanvasGroup is empty");
-                return;
-            }
-
-            if (ObjectDead(origCG))
-            {
-                DisableHintBox("hintCanvasGroup is empty");
-                return;
-            }
-            Plugin.Logger.LogInfo("NativeRow: original card panel = \"" + origCG.gameObject.name
-                + "\" parent=\"" + (origCG.transform.parent != null ? origCG.transform.parent.name : "<root>") + "\"");
-
-            // (3) clone the card panel and park it where the card would sit
-            //     next to the MAP row: original position + (MAP row - DIFF row)
-            GameObject card = null;
-            try { card = UnityEngine.Object.Instantiate(origCG.gameObject); }
-            catch (Exception e) { DisableHintBox("card clone failed: " + e.Message); return; }
-            _mapCard = card;
-
-            if (origCG.transform.parent != null)
-                card.transform.SetParent(origCG.transform.parent, false);
-
-            Vector2 origPos = Vector2.zero;
-            Vector2 rowAP = Vector2.zero, cloneAP = Vector2.zero;
-            bool haveAP = true;
-            try { origPos = (origCG.transform as RectTransform).anchoredPosition; }
-            catch { haveAP = false; }
-            try { rowAP = (row as RectTransform).anchoredPosition; }
-            catch { haveAP = false; }
-            try { cloneAP = (cloneRoot as RectTransform).anchoredPosition; }
-            catch { haveAP = false; }
-            if (!haveAP)
-            {
-                origPos = new Vector2(origCG.transform.position.x, origCG.transform.position.y);
-                rowAP = new Vector2(row.position.x, row.position.y);
-                cloneAP = new Vector2(cloneRoot.position.x, cloneRoot.position.y);
-            }
-            Vector2 cardPos = origPos + (cloneAP - rowAP);
-            var cardRT = card.transform as RectTransform;
-            if (cardRT != null) cardRT.anchoredPosition = cardPos;
-            Plugin.Logger.LogInfo("NativeRow: map card \"" + card.name
-                + "\" pos=" + cardPos.ToString("F1") + " (original=" + origPos.ToString("F1")
-                + " delta=" + (cloneAP - rowAP).ToString("F1") + ")");
-
-            // (4) re-point the box at the clone's CanvasGroup (same position
-            //     in the hierarchy as the original's own group, which is the
-            //     first one in a depth-first walk of an identical clone)
-            UnityEngine.CanvasGroup cgClone = null;
-            try
-            {
-                var cgs = card.GetComponentsInChildren<UnityEngine.CanvasGroup>(true);
-                if (cgs != null) foreach (var c in cgs) { if (c != null) { cgClone = c; break; } }
-            }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: card CanvasGroup find: " + e.Message); }
-            if (cgClone == null) { DisableHintBox("no CanvasGroup on the card clone"); return; }
-            try
-            {
-                if (fallbackField != null) fallbackField.SetValue(box, cgClone);
-                else box.hintCanvasGroup = cgClone;
-                UnityEngine.CanvasGroup readBack = null;
-                try
-                {
-                    readBack = fallbackField != null
-                        ? fallbackField.GetValue(box) as UnityEngine.CanvasGroup
-                        : box.hintCanvasGroup;
-                }
-                catch { }
-                Plugin.Logger.LogInfo("NativeRow: hint box re-pointed -> \"" + cgClone.gameObject.name
-                    + "\" readback=\"" + (readBack != null ? readBack.gameObject.name : "<null>") + "\"");
-                // Start from the hidden state: whatever alpha the original
-                // had at clone time, the first focus must fade IN.
-                try { box.ResetEffects(); } catch { }
-            }
-            catch (Exception e)
-            {
-                DisableHintBox("hintCanvasGroup write failed: " + e.Message);
-                return;
-            }
-
-            // (5) fill MAP content into the cloned card
-            MapCardContent(row);
-        }
-
-        // Disable the inherited hint box: the card leak is gone either way,
-        // we just lose the MAP card. Non-fatal.
-        private static void DisableHintBox(string why)
-        {
-            try { if (_hintBox != null && _hintBox.enabled) _hintBox.enabled = false; }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: hint box disable: " + e.Message); }
-            Plugin.Logger.LogWarning("NativeRow: map card unavailable (" + why + ") -> inherited hint box disabled, no card leak");
-        }
-
-        // --- 0.5.0: the MAP card's static two-option layout ----------------
-        // The cloned card is a copy of the native difficulty card, so its
-        // text slots are addressed in DFS order (verified against the live
-        // card dump):
-        //   [0] title                [1] hint line
-        //   [2..4]  first table row:  name / symbol / description
-        //   [5..7]  second table row: name / symbol / description
-        //   [8] "Coming Soon" badge  [9..11] third table row
-        // The two table rows become the two map options (a middle dot in
-        // each native "+" symbol slot); everything else is hidden and the
-        // card keeps its full native size (the 0.4.7 compaction is gone).
-        private static void MapCardContent(Transform row)
-        {
-            if (_mapCard == null || ObjectDead(_mapCard)) return;
-            var texts = EnumAllTexts(_mapCard.transform);
-            if (texts.Count < 12)
-            {
-                Plugin.Logger.LogWarning("NativeRow: map card text slots < 12 (found " + texts.Count + ") -> content skipped");
-                return;
-            }
-
-            _cardTitle = texts[0];
-            _cardDesc = texts[1];
-            _descMain = texts[4];
-            _descDemo = texts[7];
-            _nameMain = texts[2];
-            _symMain = texts[3];
-            _nameDemo = texts[5];
-            _symDemo = texts[6];
-            _row1GO = RowContainer(_nameMain);
-            _row2GO = RowContainer(_nameDemo);
-
-            _cardTitle.Set("MAP");
-            _cardDesc.Set(CardDescription);
-
-            // Row 1: the main story map.
-            _nameMain.Set("TRASHLANDS");
-            _symMain.Set("\u00B7");
-            _descMain.Set("The Flipping is hard Full Game map");
-            EnableWrap(_descMain);
-
-            // Row 2: the demo map. The clone inherits the game's state for
-            // this (Coming-Soon) row, so make sure the container is active
-            // before writing into it.
-            ActivateRow2();
-            _nameDemo.Set("THE TRASHLANDS (DEMO)");
-            _symDemo.Set("\u00B7");
-            _descDemo.Set("The Flipping is hard Demo map");
-            EnableWrap(_descDemo);
-
-            // Title (top band) stays at its native x=183. The bottom band
-            // keeps the native "· description" arrangement: bullet dot at
-            // x=17, description right after it at x=38, both locked to the
-            // SAME fixed text size (auto-sizing off).
-            SetSlotPos(_nameMain, 183f, 62f);
-            SetSlotPos(_nameDemo, 183f, 62f);
-            SetSlotPos(_symMain, 17f, 12f);
-            SetSlotPos(_symDemo, 17f, 12f);
-            NormalizeDescriptions();
-
-            // THE OVERLAP FIX (v0.5.4). In the native card the two visible
-            // rows live at DIFFERENT y-bands: row1 at anchoredY 0 and the
-            // lower row at anchoredY -136, split by a "Slider" separator at
-            // y=-35. But the "ComingSoon" row - which we repurpose as the
-            // DEMO map - is a hidden placeholder stacked ON TOP of row1 at
-            // the SAME pos (0,0). Merely activating it makes the two maps'
-            // names + descriptions pile on top of each other (the overlap
-            // that kept getting rejected). So park the DEMO row in the lower
-            // (-136) slot and hide the native "InfoHard" row that currently
-            // occupies it. The title underline + row divider are kept, so
-            // the two maps read as two clean rows just like the native card.
-            SetRowY(_row2GO, Row2AnchoredY);
-            HideRow3();
-
-            // The "Coming Soon" badge and the whole third table row are
-            // gone for good; AssertCardContent re-asserts this.
-            _cardHidden.Clear();
-            for (int i = 8; i <= 11; i++)
-            {
-                HideSlot(texts[i], default(AnyText));
-                _cardHidden.Add(texts[i]);
-            }
-            Plugin.Logger.LogInfo("NativeRow: map card content set (two map options, slots 8-11 hidden, bullets restored, desc size-matched)");
-
-            // The cloned card also inherits the native table's icons
-            // (diskette sprites, padlock) and separator lines. Fade them
-            // out so only the text lines remain.
-            CollectCardIcons();
-
-            // One-shot hierarchy dump of the live card layout.
-            DumpCardStructure();
-        }
-
-        // Hide a leftover card slot: disable its GameObject (removes it from
-        // render + layout). If the slot's GO contains the value slot (or is
-        // the value slot itself), disabling would hide the map name too - in
-        // that case fall back to emptying the text instead, which is always
-        // safe. Idempotent, so it can be re-run from AssertCardContent.
-        private static void HideSlot(AnyText slot, AnyText valueSlot)
-        {
-            UnityEngine.GameObject go = SlotGO(slot);
-            UnityEngine.GameObject vgo = valueSlot.Alive() ? SlotGO(valueSlot) : null;
-            try
-            {
-                if (go == null) { slot.Set(""); return; }
-                bool sameGo = vgo != null && vgo == go;
-                bool containsValue = false;
-                if (!sameGo && vgo != null)
-                {
-                    try { containsValue = vgo.transform.IsChildOf(go.transform); } catch { }
-                }
-                if (!sameGo && !containsValue)
-                {
-                    go.SetActive(false);
-                    return;
-                }
-            }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: hide slot: " + e.Message); }
-            // Shared hierarchy with the value slot: just blank the text.
-            try { slot.Set(""); } catch { }
-        }
-
-        private static UnityEngine.GameObject SlotGO(AnyText a)
-        {
-            if (!a.Alive()) return null;
-            if (a.tmp != null) return a.tmp.gameObject;
-            if (a.ugui != null) return a.ugui.gameObject;
-            return null;
-        }
-
-        // The row container for a slot: the closest ancestor that sits
-        // directly inside the card's "Container" column (i.e. the
-        // InfoChill / InfoChill(ComingSoon) / InfoHard row GameObject).
-        private static GameObject RowContainer(AnyText a)
-        {
-            var go = SlotGO(a);
-            if (go == null) return null;
-            Transform cur = go.transform;
-            while (cur != null)
-            {
-                Transform p = cur.parent;
-                if (p != null && p.name == "Container") return cur.gameObject;
-                cur = p;
-            }
-            return null;
-        }
-
-        private static bool _row2Log;
-        // Re-activate the demo row's container. The game's panel refresh
-        // deactivates this (Coming-Soon) row as part of its difficulty
-        // state sync, which makes the whole row disappear. Idempotent.
-        private static void ActivateRow2()
-        {
-            if (_row2GO == null || ObjectDead(_row2GO)) return;
-            try
-            {
-                if (!_row2GO.activeSelf)
-                {
-                    _row2GO.SetActive(true);
-                    if (!_row2Log)
-                    {
-                        _row2Log = true;
-                        Plugin.Logger.LogInfo("NativeRow: demo row was deactivated by the game -> re-activated");
-                    }
-                }
-            }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: activate row2: " + e.Message); }
-        }
-
-        private const string CardDescription = "Choose the map to start your game on.";
-
-        // Reposition a card text slot. Write-only-on-change (epsilon) so we
-        // don't churn the layout system; re-runnable from AssertCardContent
-        // in case the game's refresh moves the slot back.
-        private static void SetSlotPos(AnyText a, float x, float y)
-        {
-            try
-            {
-                var go = SlotGO(a);
-                if (go == null) return;
-                var rt = GetRT(go.transform);
-                if (rt == null) return;
-                if (Mathf.Approximately(rt.anchoredPosition.x, x) &&
-                    Mathf.Approximately(rt.anchoredPosition.y, y)) return;
-                rt.anchoredPosition = new Vector2(x, y);
-            }
-            catch { }
-        }
-
-        // --- 0.5.5: description left-edge + size normalization ---
-
-        // Read a text slot's font size (TMP or legacy UGUI). 0 when absent.
-        private static int ReadFS(AnyText a)
-        {
-            try
-            {
-                if (a.tmp != null) return Mathf.RoundToInt(a.tmp.fontSize);
-                if (a.ugui != null) return a.ugui.fontSize;
-            }
-            catch { }
-            return 0;
-        }
-
-        // Set a text slot's font size to a FIXED value. Disables TMP auto-
-        // sizing (min = max = value) so long and short strings render at the
-        // SAME size. This is what made the longer "Main Story map"
-        // description render smaller than the shorter "Demo map" one: with
-        // auto-sizing on, the longer text shrinks to fit the box.
-        private static void SetFS(AnyText a, int fs)
-        {
-            try
-            {
-                if (a.tmp != null)
-                {
-                    if (a.tmp.enableAutoSizing) a.tmp.enableAutoSizing = false;
-                    if (Mathf.Abs(a.tmp.fontSize - fs) > 0.01f ||
-                        a.tmp.fontSizeMin != fs || a.tmp.fontSizeMax != fs)
-                    {
-                        a.tmp.fontSize = fs;
-                        a.tmp.fontSizeMin = fs;
-                        a.tmp.fontSizeMax = fs;
-                    }
-                }
-                if (a.ugui != null && a.ugui.fontSize != fs) a.ugui.fontSize = fs;
-            }
-            catch { }
-        }
-
-        // Ensure a text slot's GameObject is visible again (v0.5.5 briefly
-        // hid the bullet dots; a refresh or stale state must not keep them
-        // hidden). No-op when already active or absent.
-        private static void ShowSlot(AnyText a)
-        {
-            try
-            {
-                var go = SlotGO(a);
-                if (go != null && !go.activeSelf) go.SetActive(true);
-            }
-            catch { }
-        }
-
-        // Lock BOTH map descriptions to the SAME fixed text size (taken from
-        // the demo description, which the user considers the correct size)
-        // and re-pin the native "· description" bottom-band arrangement
-        // (bullet at x=17, description at x=38). Re-runnable every Sync
-        // tick: the game's refresh can re-enable TMP auto-sizing or move
-        // the slots back.
-        private static void NormalizeDescriptions()
-        {
-            try
-            {
-                if (!_descMain.Alive() && !_descDemo.Alive()) return;
-                int fs = ReadFS(_descDemo);
-                if (fs <= 0) fs = ReadFS(_descMain);
-                if (fs <= 0) fs = 20;
-                SetFS(_descMain, fs);
-                SetFS(_descDemo, fs);
-                ShowSlot(_symMain);
-                ShowSlot(_symDemo);
-                SetSlotPos(_symMain, 17f, 12f);
-                SetSlotPos(_symDemo, 17f, 12f);
-                SetSlotPos(_descMain, 38f, 12f);
-                SetSlotPos(_descDemo, 38f, 12f);
-            }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: normalize desc: " + e.Message); }
-        }
-
-        // Reposition a whole ROW container (a direct child of the card's
-        // "Container"). The native card stacks its two visible rows 136px
-        // apart; the Coming-Soon row sits ON TOP of row1 (same anchoredY 0),
-        // which is why merely re-activating it makes row1 + row2 overlap.
-        // We move our demo row into the lower slot instead. Write-only-on-
-        // change; re-runnable from AssertCardContent (the game's refresh may
-        // move it back).
-        private static void SetRowY(GameObject go, float y)
-        {
-            try
-            {
-                if (go == null || ObjectDead(go)) return;
-                var rt = GetRT(go.transform);
-                if (rt == null) return;
-                if (Mathf.Approximately(rt.anchoredPosition.y, y)) return;
-                rt.anchoredPosition = new Vector2(rt.anchoredPosition.x, y);
-            }
-            catch { }
-        }
-
-        // Row 3 = the row container that is neither row1 (main) nor row2
-        // (demo). Natively this is "InfoHard". We hide it so only the two
-        // map options remain.
-        private static GameObject FindRow3()
-        {
-            if (_row2GO == null || ObjectDead(_row2GO)) return null;
-            Transform container = _row2GO.transform.parent;
-            if (container == null) return null;
-            // Prefer the native "InfoHard" row (the lower row we park our
-            // DEMO row onto) by name; fall back to any "Info" row we don't
-            // own. Never return row1 or row2.
-            GameObject fallback = null;
-            for (int i = 0; i < container.childCount; i++)
-            {
-                GameObject ch = container.GetChild(i).gameObject;
-                if (ch == _row2GO) continue;
-                if (_row1GO != null && ch == _row1GO) continue;
-                if (ch.name.IndexOf("Info", 0, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                if (ch.name.IndexOf("InfoHard", 0, StringComparison.OrdinalIgnoreCase) >= 0) return ch;
-                fallback = ch;
-            }
-            return fallback;
-        }
-
-        // Hide row3 (InfoHard "Hard"/Checkpoints) so only the two map rows
-        // are shown. Idempotent; re-runnable from AssertCardContent.
-        private static void HideRow3()
-        {
-            try
-            {
-                if (_row3GO == null) _row3GO = FindRow3();
-                if (_row3GO != null && !ObjectDead(_row3GO) && _row3GO.activeSelf)
-                    _row3GO.SetActive(false);
-            }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: hide row3: " + e.Message); }
-        }
-
-        // Enable word wrapping so a long description wraps to a second
-        // line inside the 100px-tall row instead of spilling past the
-        // card edge. The card's slots are all TMP (verified via the live
-        // dump); idempotent, so it can be re-asserted every Sync tick
-        // (the game's refresh may reset the flag).
-        private static void EnableWrap(AnyText a)
-        {
-            try
-            {
-                if (a.tmp != null && !a.tmp.enableWordWrapping) a.tmp.enableWordWrapping = true;
-            }
-            catch { }
-        }
-
-        // The cloned card inherits the native table's icons (the "save"
-        // diskette = T_Checkpoint_Atlas_6, T_Padlock) and the table's
-        // separator lines (Slider sprites). Fade ALL of them so only the
-        // text lines remain - safer than disabling the GameObjects, since
-        // it keeps the card layout intact. The card's background
-        // (ElementBackground) sprites are left as-is.
-        private static void CollectCardIcons()
-        {
-            _cardIcons.Clear();
-            if (_mapCard == null || ObjectDead(_mapCard)) return;
-            try { WalkCardIcons(_mapCard.transform, 0); }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: card icons: " + e.Message); }
-            Plugin.Logger.LogInfo("NativeRow: card icons faded=" + _cardIcons.Count);
-        }
-
-        // One-shot structural dump of the card: full indented hierarchy with
-        // each node's active state, rect size, and (for Images) the sprite
-        // name. This tells us which containers the text rows live in and
-        // where the card's height actually comes from, so the compact layout
-        // can target the right nodes.
-        private static bool _cardDumped2;
-        private static void DumpCardStructure()
-        {
-            if (_cardDumped2) return;
-            _cardDumped2 = true;
-            if (_mapCard == null || ObjectDead(_mapCard)) return;
-            try { WalkCardStructure(_mapCard.transform, 0); }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: card dump: " + e.Message); }
-        }
-
-        private static void WalkCardStructure(Transform t, int depth)
-        {
-            if (t == null || depth > 12) return;
-            string pad = new string(' ', depth * 2);
-            string info = "";
-            try
-            {
-                bool act = true;
-                try { act = t.gameObject.activeInHierarchy; } catch { }
-                info += "act=" + (act ? "Y" : "N");
-                RectTransform rt = GetRT(t);
-                if (rt != null)
-                {
-                    try
-                    {
-                        info += " rect=(" + Mathf.Round(rt.rect.width) + "x" + Mathf.Round(rt.rect.height) + ")"
-                            + " anchor=(" + Mathf.Round(rt.anchorMin.x) + "," + Mathf.Round(rt.anchorMin.y) + ")-"
-                            + "(" + Mathf.Round(rt.anchorMax.x) + "," + Mathf.Round(rt.anchorMax.y) + ")"
-                            + " pivot=(" + Mathf.Round(rt.pivot.x) + "," + Mathf.Round(rt.pivot.y) + ")"
-                            + " pos=(" + Mathf.Round(rt.anchoredPosition.x) + "," + Mathf.Round(rt.anchoredPosition.y) + ")";
-                    }
-                    catch { }
-                }
-                var img = t.GetComponent<UnityEngine.UI.Image>();
-                if (img != null && img.sprite != null) info += " img=\"" + img.sprite.name + "\"";
-                var tmp = t.GetComponent<TMPro.TMP_Text>();
-                if (tmp != null)
-                {
-                    try
-                    {
-                        info += " TMP=\"" + (tmp.text ?? "").Trim() + "\""
-                            + " fs=" + tmp.fontSize
-                            + " line=" + Mathf.Round(tmp.lineSpacing)
-                            + " wrap=" + tmp.enableWordWrapping
-                            + " valign=" + tmp.verticalAlignment
-                            + " align=" + tmp.alignment;
-                    }
-                    catch { }
-                }
-            }
-            catch { }
-            Plugin.Logger.LogInfo("NativeRow: cardtree " + pad + t.name + " " + info);
-            for (int i = 0; i < t.childCount; i++) WalkCardStructure(t.GetChild(i), depth + 1);
-        }
-
-        private static void WalkCardIcons(Transform t, int depth)
-        {
-            if (t == null || depth > 10) return;
-            try
-            {
-                var img = t.GetComponent<UnityEngine.UI.Image>();
-                if (img != null && img.sprite != null)
-                {
-                    string sn = img.sprite.name ?? "";
-                    // Keep the card's background (ElementBackground) AND the
-                    // "Slider" lines visible - the one under the title is the
-                    // card's underline and the one at y=-35 is the divider
-                    // BETWEEN the two map rows, so keeping them makes the
-                    // card read like the native difficulty card. Fade only the
-                    // per-row diskette (T_Checkpoint) / padlock (T_Padlock)
-                    // icons, which carry no meaning on a MAP card.
-                    bool keep = sn.IndexOf("Slider", StringComparison.OrdinalIgnoreCase) >= 0
-                             || sn.IndexOf("ElementBackground", StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (!keep)
-                    {
-                        Color c = img.color; c.a = 0f; img.color = c;
-                        _cardIcons.Add(img);
-                    }
-                }
-            }
-            catch { }
-            for (int i = 0; i < t.childCount; i++) WalkCardIcons(t.GetChild(i), depth + 1);
-        }
-
-        // Re-assert the card's texts + layout (called from Sync, i.e. within
-        // ~1s of any game-side reset and after a map change). The game's
-        // panel refresh overwrites the row names with the selected
-        // difficulty ("CHILL"), deactivates the Coming-Soon row container,
-        // and resets TMP settings - so ALL of the card's text slots, the
-        // row-2 container, the hidden slots and the word-wrap flags are
-        // re-asserted here. Write-only-on-change so we don't force TMP
-        // reflow or layout every second.
-        private static void AssertCardContent()
-        {
-            if (_mapCard == null || ObjectDead(_mapCard)) return;
-            try
-            {
-                SetIfChanged(_cardTitle, "MAP");
-                SetIfChanged(_cardDesc, CardDescription);
-                SetIfChanged(_nameMain, "TRASHLANDS");
-                SetIfChanged(_symMain, "\u00B7");
-                SetIfChanged(_descMain, "The Flipping is hard Full Game map");
-                SetIfChanged(_nameDemo, "THE TRASHLANDS (DEMO)");
-                SetIfChanged(_symDemo, "\u00B7");
-                SetIfChanged(_descDemo, "The Flipping is hard Demo map");
-                EnableWrap(_descMain);
-                EnableWrap(_descDemo);
-                SetSlotPos(_nameMain, 183f, 62f);
-                SetSlotPos(_nameDemo, 183f, 62f);
-                // Re-lock both descriptions to the SAME fixed text size and
-                // re-pin the "· description" arrangement (the game's refresh
-                // can re-enable TMP auto-sizing or move slots back between
-                // ticks).
-                NormalizeDescriptions();
-                ActivateRow2();
-                // Re-park the DEMO row in the lower slot and keep the native
-                // "InfoHard" row hidden - the game's refresh can move it back
-                // onto row1 (y=0) or restore InfoHard between ticks.
-                SetRowY(_row2GO, Row2AnchoredY);
-                HideRow3();
-                foreach (var h in _cardHidden) HideSlot(h, default(AnyText));
-                foreach (var im in _cardIcons)
-                {
-                    if (im == null) continue;
-                    Color c = im.color; c.a = 0f; im.color = c;
-                }
-            }
-            catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: card content assert: " + e.Message); }
-        }
-
-        private static void SetIfChanged(AnyText a, string want)
-        {
-            if (!a.Alive()) return;
-            foreach (var s in a.Values())
-            {
-                if (s == want) return;
-                a.Set(want);
-                return;
-            }
-            // all values were null - write anyway
-            a.Set(want);
-        }
-
-        // --- 0.4.3 (C): the per-frame "(Story)" label sweep -----------------
-        // The native save-slot header, map preview and map button render the
-        // catalog's raw DisplayName ("THE TRASHLANDS (STORY) (DEMO)"), which
-        // the game only sets on its own refresh. We find them by text content
-        // (no class dependency), and while the screen is visible we rewrite
-        // any of them that contain "(Story)" (case-insensitive). Per-frame
-        // dirty check = zero flicker even when the game re-sets a label.
-        internal static void SweepStory()
-        {
-            if (_screenRoot == null || ObjectDead(_screenRoot.gameObject))
-            {
-                _screenRoot = null;
-                _screenTexts = null;
-                return;
-            }
-
-            float now = Time.unscaledTime;
-            // Rebuild the slot list at most once a second; it only matters
-            // that it is fresh enough to catch texts the game (re)creates.
-            if (_screenTexts == null || now - _lastSweepRebuild > 1f)
-            {
-                try { _screenTexts = EnumAllTexts(_screenRoot); } catch { _screenTexts = null; }
-                _lastSweepRebuild = now;
-                if (_screenTexts == null) return;
-            }
-
-            foreach (var a in _screenTexts)
-            {
-                try
-                {
-                    foreach (var s in a.Values())
-                    {
-                        if (s == null) continue;
-                        string cleaned = CleanStory(s);
-                        if (cleaned == s) continue;
-                        string before = s;
-                        a.Set(cleaned);
-                        if (now - _lastSweepLog > 5f)
-                        {
-                            Plugin.Logger.LogInfo("NativeRow: story-sweep \"" + before + "\" -> \"" + cleaned + "\"");
-                            _lastSweepLog = now;
-                        }
-                    }
-                }
-                catch { }
-            }
-        }
-
-        // "THE TRASHLANDS (STORY) (DEMO)" -> "THE TRASHLANDS (DEMO)".
-        // Removes the (Story) marker in any casing, then tidies the doubled
-        // space it leaves behind. No-op when the marker is absent.
-        private static string CleanStory(string s)
-        {
-            try
-            {
-                string r = System.Text.RegularExpressions.Regex.Replace(s, @"\(\s*Story\s*\)", string.Empty, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (r == s) return s;
-                r = System.Text.RegularExpressions.Regex.Replace(r, "  +", " ");
-                return r;
-            }
-            catch { return s; }
-        }
-
-        // Walk up from the row to the nearest Canvas: that is the START GAME
-        // screen's root, under which the header/preview/button labels live.
-        private static Transform FindScreenRoot(Transform row)
-        {
-            Transform t = row;
-            for (int depth = 0; t != null && depth < 12; depth++, t = t.parent)
-            {
-                try
-                {
-                    if (((Component)t).GetComponent<UnityEngine.Canvas>() != null) return t;
-                }
-                catch { }
-            }
-            return null;
-        }
-
-        // Unity-object "dead" check that survives IL2CPP interop (overloaded
-        // == treats a destroyed object as null; the plain field check is kept
-        // for the never-assigned case).
-        private static bool ObjectDead(UnityEngine.Object o)
-        {
-            try { return o == null; } catch { return true; }
-        }
-
-        private struct AnyText
-        {
-            public TMPro.TMP_Text tmp;
-            public UnityEngine.UI.Text ugui;
-
-            public bool Alive()
-            {
-                return tmp != null || ugui != null;
-            }
-
-            public string Kind()
-            {
-                if (tmp != null && ugui != null) return "TMP+UGUI";
-                if (tmp != null) return "TMP";
-                return "UGUI";
-            }
-
-            public string[] Values()
-            {
-                var r = new List<string>();
-                try { if (tmp != null) r.Add(tmp.text); } catch { }
-                try { if (ugui != null) r.Add(ugui.text); } catch { }
-                return r.ToArray();
-            }
-
-            public void Set(string v)
-            {
-                try { if (tmp != null) tmp.text = v; } catch { }
-                try { if (ugui != null) ugui.text = v; } catch { }
-            }
-        }
-
-        private static int RenameTexts(Transform root, string from, string to)
-        {
-            int n = 0;
-            foreach (var a in EnumAllTexts(root))
-            {
-                try
-                {
-                    bool match = false;
-                    foreach (var s in a.Values())
-                        if (s != null && s.Trim().ToUpperInvariant() == from) { match = true; break; }
-                    if (!match) continue;
-                    a.Set(to);
-                    string rb = "?";
-                    foreach (var s in a.Values()) { if (s != null) { rb = s; break; } }
-                    Plugin.Logger.LogInfo("NativeRow: " + a.Kind() + " \"" + from + "\" -> \"" + to + "\" readback=\"" + rb + "\"");
-                    n++;
-                }
-                catch (Exception e) { Plugin.Logger.LogWarning("NativeRow: rename: " + e.Message); }
-            }
-            return n;
-        }
-
-        private static List<AnyText> EnumAllTexts(Transform root)
-        {
-            var list = new List<AnyText>();
-            if (root == null) return list;
-            WalkAllTexts(root, 0, list);
-            return list;
-        }
-
-        private static void WalkAllTexts(Transform t, int depth, List<AnyText> list)
-        {
-            if (t == null || depth > 8) return;
-            try
-            {
-                var comp = (Component)t;
-                var tmp = comp.GetComponent<TMPro.TMP_Text>();
-                var ugui = comp.GetComponent<UnityEngine.UI.Text>();
-                if (tmp != null || ugui != null) list.Add(new AnyText { tmp = tmp, ugui = ugui });
-            }
-            catch { }
-            for (int i = 0; i < t.childCount; i++) WalkAllTexts(t.GetChild(i), depth + 1, list);
-        }
-
-        private static void DumpTree(Transform root, string tag)
-        {
-            if (root == null) return;
-            DumpWalk(root, 0, tag);
-        }
-
-        private static void DumpWalk(Transform t, int depth, string tag)
-        {
-            if (t == null || depth > 8) return;
-            var sb = new System.Text.StringBuilder();
-            try
-            {
-                var comp = (Component)t;
-                var tmp = comp.GetComponent<TMPro.TMP_Text>();
-                if (tmp != null) { try { sb.Append(" TMP=\"").Append(tmp.text).Append('"'); } catch { sb.Append(" TMP=?"); } }
-                var ugui = comp.GetComponent<UnityEngine.UI.Text>();
-                if (ugui != null) { try { sb.Append(" UGUI=\"").Append(ugui.text).Append('"'); } catch { sb.Append(" UGUI=?"); } }
-                if (comp.GetComponent<TMPro.TMP_Dropdown>() != null) sb.Append(" DROPDOWN");
-            }
-            catch (Exception e) { sb.Append(" ERR=").Append(e.Message); }
-            Plugin.Logger.LogInfo("NativeRow[" + tag + "] " + new string(' ', depth * 2) + t.name + (t.gameObject.activeSelf ? "" : " [INACTIVE]") + sb.ToString());
-            for (int i = 0; i < t.childCount; i++) DumpWalk(t.GetChild(i), depth + 1, tag);
-        }
-
-        private static int FindIndexByKey(string key)
-        {
-            if (key == null || _optionKeys == null) return -1;
-            for (int i = 0; i < _optionKeys.Count; i++)
-                if (_optionKeys[i] == key) return i;
-            return -1;
-        }
-
-        // --- hierarchy helpers (defensive GetComponent, no unsafe casts) ---
-
-        private static bool HasDropdown(Transform t)
-        {
-            if (t == null) return false;
-            try { return ((Component)t).GetComponent<TMPro.TMP_Dropdown>() != null; } catch { return false; }
-        }
-
-        private static TMPro.TMP_Dropdown GetTMPDropdown(Transform t)
-        {
-            if (t == null) return null;
-            try { var d = ((Component)t).GetComponent<TMPro.TMP_Dropdown>(); if (d != null) return d; } catch { }
-            for (int i = 0; i < t.childCount; i++)
-            {
-                var c = t.GetChild(i);
-                try { var d = ((Component)c).GetComponent<TMPro.TMP_Dropdown>(); if (d != null) return d; } catch { }
-            }
-            return null;
-        }
-
-        // Strip every component on the clone that can open the game's
-        // difficulty description card (StartGameManager.extraInfoPanel via
-        // ShowGameInfo). The native DIFFICULTY row's wiring is cloned along
-        // with it:
-        //   - Buttons on the row outside the dropdown (onClick -> info panel)
-        //   - EHS.GameInfoView components, if any sit on the row
-        // The dropdown's own button (its root and the template subtree, where
-        // the popup item buttons live) is kept intact so the MAP dropdown
-        // still opens and its entries are clickable.
-        private static void NeutralizeInfoTriggers(Transform root)
-        {
-            int buttons = 0;
-            int views = 0;
-            CollectTriggers(root, 0, ref buttons, ref views);
-            Plugin.Logger.LogInfo("NativeRow: neutralized difficulty-card triggers on clone (buttons=" + buttons + " infoViews=" + views + ")");
-        }
-
-        private static void CollectTriggers(Transform t, int depth, ref int buttons, ref int views)
-        {
-            if (t == null || depth > 8) return;
-            try
-            {
-                var gv = ((Component)t).GetComponent<EHS.GameInfoView>();
-                if (gv != null)
-                {
-                    try
-                    {
-                        if (gv.enabled) gv.enabled = false;
-                        views++;
-                    }
-                    catch (Exception e) { Plugin.Logger.LogWarning("NativeRow infoView disable: " + e.Message); }
-                }
-                var b = ((Component)t).GetComponent<UnityEngine.UI.Button>();
-                if (b != null)
-                {
-                    // Keep the dropdown's own button (root + template subtree).
-                    bool keep = false;
-                    try { keep = (_dd != null) && ((b.gameObject == _dd.gameObject) || IsDescendant(t, _dd.transform)); } catch { }
-                    if (keep) return;
-                    try
-                    {
-                        if (b.enabled) { b.enabled = false; buttons++; }
-                        b.onClick.RemoveAllListeners();
-                    }
-                    catch (Exception e) { Plugin.Logger.LogWarning("NativeRow button neutralize: " + e.Message); }
-                }
-            }
-            catch { }
-            for (int i = 0; i < t.childCount; i++) CollectTriggers(t.GetChild(i), depth + 1, ref buttons, ref views);
-        }
-
-        // True when maybeChild is root or a descendant of root.
-        private static bool IsDescendant(Transform maybeChild, Transform root)
-        {
-            if (root == null) return false;
-            Transform t = maybeChild;
-            while (t != null)
-            {
-                if (t == root) return true;
-                t = t.parent;
-            }
-            return false;
-        }
-
-        // Smallest ancestor of the dropdown that also owns a text label
-        // (a sibling child) = the row container.
-        private static Transform FindRow(Transform start)
-        {
-            if (start == null) return null;
-            Transform t = start.parent;
-            for (int depth = 0; t != null && depth < 6; depth++)
-            {
-                if (FindRowLabel(t).Alive()) return t;
-                t = t.parent;
-            }
-            return null;
-        }
-
-        // The row's label = a child text component that is not the dropdown
-        // box (TMP_Text and/or UGUI Text). Returns an AnyText (Alive() is true
-        // when a component was found).
-        private static AnyText FindRowLabel(Transform rowT)
-        {
-            var r = default(AnyText);
-            if (rowT == null) return r;
-            for (int i = 0; i < rowT.childCount; i++)
-            {
-                var c = rowT.GetChild(i);
-                if (HasDropdown(c)) continue;
-                try
-                {
-                    var comp = (Component)c;
-                    var tmp = comp.GetComponent<TMPro.TMP_Text>();
-                    var ugui = comp.GetComponent<UnityEngine.UI.Text>();
-                    if (tmp != null || ugui != null) return new AnyText { tmp = tmp, ugui = ugui };
-                }
-                catch { }
-            }
-            return r;
-        }
-
-        // Insert the clone directly below the native DIFFICULTY row (inside the
-        // GAME SETTINGS section). Two strategies:
-        //   1. A VerticalLayoutGroup owns the column -> parent the clone there
-        //      and SetSiblingIndex right after the DIFFICULTY row, then force a
-        //      layout rebuild so the shift happens immediately.
-        //   2. No layout group -> hand-place the clone just below the row and
-        //      shift every sibling that was below the row down by
-        //      (row height + gap). Original positions are captured on first
-        //      sight so repeated calls don't accumulate drift.
-        // Idempotent: safe to call every tick.
-        private static void Relocate(Transform rowOrig, Transform cloneT)
-        {
-            if (rowOrig == null || cloneT == null) return;
-            try
-            {
-                Transform parent = FindColumnParent(rowOrig, _startBtn);
-                if (parent == null) parent = rowOrig.parent;
-                if (parent == null) return;
-
-                // --- strategy 1: VerticalLayoutGroup ---
-                var vlg = FindLayoutRoot(rowOrig, parent);
-                if (vlg != null && rowOrig.parent == vlg.transform)
-                {
-                    Transform layoutRoot = vlg.transform;
-                    cloneT.SetParent(layoutRoot, true);
-                    cloneT.SetSiblingIndex(SiblingIndex(rowOrig, layoutRoot) + 1);
-                    var rt = GetRT(layoutRoot);
-                    if (rt != null)
-                    {
-                        try { UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate(rt); } catch { }
-                    }
-                    LogRelocate("layout");
-                    return;
-                }
-
-                // --- strategy 2: hand placement ---
-                RectTransform rowRt = GetRT(rowOrig);
-                RectTransform cloneRt = GetRT(cloneT);
-                if (rowRt == null || cloneRt == null) return;
-                cloneT.SetParent(parent, true);
-                float rowH = cloneRt.rect.height > 0f ? cloneRt.rect.height : rowRt.rect.height;
-                Vector3 rowBottom = rowRt.TransformPoint(new Vector3(0f, -rowRt.rect.height * 0.5f, 0f));
-
-                // Measure the game's own spacing below the row (first call only).
-                if (_naturalGap <= 0f)
-                {
-                    float nearestTop = float.MaxValue;
-                    for (int i = 0; i < parent.childCount; i++)
-                    {
-                        var c = parent.GetChild(i);
-                        if (c == rowOrig || c == cloneT) continue;
-                        var cr = GetRT(c);
-                        if (cr == null) continue;
-                        Vector3 cTop = cr.TransformPoint(new Vector3(0f, cr.rect.height * 0.5f, 0f));
-                        if (cTop.y > rowBottom.y && cTop.y < nearestTop) nearestTop = cTop.y;
-                    }
-                    if (nearestTop < float.MaxValue && nearestTop - rowBottom.y > 0f)
-                        _naturalGap = nearestTop - rowBottom.y;
-                }
-                float gap = _naturalGap > 0f ? _naturalGap : 10f;
-                float shift = rowH + gap;
-
-                cloneRt.position = new Vector3(rowBottom.x, rowBottom.y - rowH * 0.5f - gap, rowBottom.z);
-
-                for (int i = 0; i < parent.childCount; i++)
-                {
-                    var c = parent.GetChild(i);
-                    if (c == rowOrig || c == cloneT) continue;
-                    var cr = GetRT(c);
-                    if (cr == null) continue;
-                    Vector3 cBot = cr.TransformPoint(new Vector3(0f, -cr.rect.height * 0.5f, 0f));
-                    if (cBot.y >= rowBottom.y - 0.5f) continue; // not below the row
-                    ShiftEntry entry = default;
-                    bool have = false;
-                    for (int k = 0; k < _shifts.Count; k++)
-                    {
-                        if (_shifts[k].t == c) { entry = _shifts[k]; have = true; break; }
-                    }
-                    if (!have)
-                    {
-                        entry.t = c;
-                        entry.orig = cr.position;
-                        _shifts.Add(entry);
-                    }
-                    cr.position = new Vector3(entry.orig.x, entry.orig.y - shift, entry.orig.z);
-                }
-                LogRelocate("manual");
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("NativeRow.Relocate: " + e.Message);
-            }
-        }
-
-        // Nearest common ancestor of the row and the START button (the column).
-        private static Transform FindColumnParent(Transform from, Transform stop)
-        {
-            if (from == null) return null;
-            if (stop != null)
-            {
-                Transform t = from.parent;
-                for (int depth = 0; t != null && depth < 12; depth++)
-                {
-                    if (IsAncestor(t, stop)) return t;
-                    t = t.parent;
-                }
-            }
-            return from.parent;
-        }
-
-        private static bool IsAncestor(Transform maybeRoot, Transform target)
-        {
-            Transform t = target;
-            while (t != null)
-            {
-                if (t == maybeRoot) return true;
-                t = t.parent;
-            }
-            return false;
-        }
-
-        // Nearest ancestor of the row (up to columnParent) with a VerticalLayoutGroup.
-        private static UnityEngine.UI.VerticalLayoutGroup FindLayoutRoot(Transform rowOrig, Transform columnParent)
-        {
-            Transform t = rowOrig.parent;
-            for (int depth = 0; t != null && depth < 12; depth++)
-            {
-                var vlg = GetVLG(t);
-                if (vlg != null) return vlg;
-                if (t == columnParent) break;
-                t = t.parent;
-            }
-            return null;
-        }
-
-        private static UnityEngine.UI.VerticalLayoutGroup GetVLG(Transform t)
-        {
-            if (t == null) return null;
-            try { return ((Component)t).GetComponent<UnityEngine.UI.VerticalLayoutGroup>(); } catch { return null; }
-        }
-
-        private static int SiblingIndex(Transform child, Transform parent)
-        {
-            if (child == null || parent == null) return 0;
-            for (int i = 0; i < parent.childCount; i++)
-                if (parent.GetChild(i) == child) return i;
-            return parent.childCount;
-        }
-
-        private static RectTransform GetRT(Transform t)
-        {
-            if (t == null) return null;
-            RectTransform rt = t as RectTransform;
-            if (rt != null) return rt;
-            try { rt = ((Component)t).GetComponent<RectTransform>(); } catch { }
-            return rt;
-        }
-
-        private static void LogRelocate(string mode)
-        {
-            if (_relLogged) return;
-            _relLogged = true;
-            Plugin.Logger.LogInfo("NativeRow: relocated via " + mode +
-                " shifted=" + _shifts.Count +
-                " gap=" + (_naturalGap > 0f ? _naturalGap.ToString("F0") : "10(default)"));
-        }
-
-        // One-time structural dump of the settings column so placement can be
-        // debugged from the log alone (child names, rects, layout components).
-        private static bool _dumpedColumn;
-        private static void DumpColumn(Transform column)
-        {
-            if (column == null || _dumpedColumn) return;
-            _dumpedColumn = true;
-            try
-            {
-                var rt = GetRT(column);
-                var comps = new System.Text.StringBuilder();
-                try { if (GetVLG(column) != null) comps.Append(" VerticalLayoutGroup"); } catch { }
-                try { if (((Component)column).GetComponent<UnityEngine.UI.HorizontalLayoutGroup>() != null) comps.Append(" HorizontalLayoutGroup"); } catch { }
-                try { if (((Component)column).GetComponent<UnityEngine.UI.GridLayoutGroup>() != null) comps.Append(" GridLayoutGroup"); } catch { }
-                try { if (((Component)column).GetComponent<UnityEngine.UI.ContentSizeFitter>() != null) comps.Append(" ContentSizeFitter"); } catch { }
-                try { if (((Component)column).GetComponent<UnityEngine.UI.LayoutRebuilder>() != null) comps.Append(" LayoutRebuilder"); } catch { }
-                Plugin.Logger.LogInfo("NativeRow[col] " + column.name +
-                    (rt != null ? " rect=" + rt.rect : "") + comps.ToString());
-                for (int i = 0; i < column.childCount; i++)
-                {
-                    var c = column.GetChild(i);
-                    var crt = GetRT(c);
-                    var cc = new System.Text.StringBuilder();
-                    try { if (GetVLG(c) != null) cc.Append(" VLG"); } catch { }
-                    try { if (((Component)c).GetComponent<UnityEngine.UI.HorizontalLayoutGroup>() != null) cc.Append(" HLG"); } catch { }
-                    try { if (((Component)c).GetComponent<UnityEngine.UI.LayoutElement>() != null) cc.Append(" LayoutElement"); } catch { }
-                    try { if (((Component)c).GetComponent<TMPro.TMP_Dropdown>() != null) cc.Append(" DROPDOWN"); } catch { }
-                    var lab = FindRowLabel(c);
-                    if (lab.Alive())
-                    {
-                        foreach (var s in lab.Values()) { if (s != null) { cc.Append(" TEXT=\"").Append(s).Append('"'); break; } }
-                    }
-                    Plugin.Logger.LogInfo("NativeRow[col]   [" + i + "] " + c.name +
-                        (c.gameObject.activeSelf ? "" : " [INACTIVE]") +
-                        (crt != null ? " rect=" + crt.rect : "") + cc.ToString());
-                }
-            }
-            catch (Exception e)
-            {
-                Plugin.Logger.LogWarning("NativeRow[col] dump: " + e.Message);
-            }
-        }
-    }
 
     // --- map catalog access ---
-
-    internal struct MapRow
-    {
-        internal string Key;
-        internal string Label;
-    }
 
     internal static class Maps
     {
         private static MapCatalog _catalog;
         private static BootstrapGlobal _bg;
-        private static List<MapRow> _rows;
-        private static MapCatalog _rowsCatalog;
         private static float _lastTry = -999f;
 
         internal static BootstrapGlobal GetBootstrapGlobal()
@@ -2679,108 +197,337 @@ namespace DemoMapSwitcher
             try { _catalog = bg.GlobalRefs?.MapCatalog; } catch { }
             return _catalog;
         }
+    }
 
-        internal static List<MapRow> GetAll(MapCatalog cat)
+    // --- rev15.4: native picker card for the demo map ---
+    //
+    // The native new-game screen only shows the maps in the catalog's
+    // menuMaps list, and the demo map is absent from it (our own dropdown
+    // already offers it via mapsByPrimaryKey). Instead of drawing our own
+    // fake row (removed in rev15.4), add the real demo MapSo to the native
+    // picker: styled like the Trashlands card (STORY badge, its thumbnail)
+    // and placed right after the Trashlands card (2nd slot; rev15.6).
+    // The game renders and handles everything itself, so selection, hover
+    // and START GAME all keep native behaviour.
+    //
+    // Grounds (12/22 interop dumps): RebuildMenuMaps / CompareMenuMaps /
+    // IsAvailable / ApplyRemoteAvailability are PRIVATE - never called.
+    // menuMaps and mapsByPrimaryKey are pub get/set; every MapSo setter
+    // used below is pub; List<T>.Add/Insert/RemoveAt/Count/indexer,
+    // Dictionary<K,V> indexer and ContainsKey are pub (Il2Cppmscorlib
+    // projections; verified 12/23). One-shot logging; zero output once
+    // the card is already in its slot.
+
+    internal static class DemoCard
+    {
+        internal const string DemoKey = "OfficialMap_TrashlandsStoryDemo";
+        internal const string TrashlandsKey = "OfficialMap_TrashlandsStory";
+        internal const string DemoTitle = "Trashlands (demo)";
+
+        private static bool _running; // re-entrancy guard
+        private static bool _warnedMissing;
+        private static bool _announced;
+        private static bool _diagDone; // one-shot name-field diagnostic
+        private static MapCatalog _subscribed;
+        private static Il2CppSystem.Action _changedHandler; // ONE instance: remove needs the same one add used
+
+        // Build the Il2CppSystem.Action wrapper exactly once (from a
+        // single System.Action) so add_ and remove_CatalogChanged always
+        // hand the catalog the identical delegate instance.
+        private static Il2CppSystem.Action ChangedHandler()
         {
-            if (cat == null) return new List<MapRow>();
-            if (_rows != null && ReferenceEquals(_rowsCatalog, cat)) return _rows;
+            if (_changedHandler == null)
+            {
+                _changedHandler = new System.Action(OnCatalogChanged);
+            }
+            return _changedHandler;
+        }
 
-            var rows = new List<MapRow>();
+        internal static void Tick()
+        {
+            MapCatalog cat = null;
+            try { cat = Maps.GetCatalog(); } catch { }
+            if (cat == null) return;
+            Ensure(cat);
+        }
+
+        internal static MapSo Resolve(MapCatalog cat, string key)
+        {
+            MapSo m = null;
+            try { if (cat.TryResolve(key, out m)) return m; } catch { }
+            m = null;
+            try { if (cat.TryGetDisplayMap(key, out m)) return m; } catch { }
+            return null;
+        }
+
+        private static void Ensure(MapCatalog cat)
+        {
+            if (cat == null) return;
+            if (_running) return;
+            _running = true;
             try
             {
-                foreach (var kv in cat.mapsByPrimaryKey)
+                // Re-subscribe on catalog instance change: a rebuild
+                // (CatalogChanged) replaces menuMaps, so re-run Ensure
+                // once it fires.
+                try
                 {
-                    if (kv.Key == null) continue;
-                    // "OfficialMap_Empty" is a catalog placeholder, not a map
-                    // you can actually play - keep it out of the drop-down.
-                    if (kv.Key.IndexOf("empty", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                    MapSo m = null;
-                    try { m = kv.Value; } catch { }
-                    if (m == null) continue;
+                    if (!ReferenceEquals(cat, _subscribed))
+                    {
+                        if (_subscribed != null)
+                        {
+                            try { _subscribed.remove_CatalogChanged(ChangedHandler()); } catch { }
+                        }
+                        try { cat.add_CatalogChanged(ChangedHandler()); } catch { }
+                        _subscribed = cat;
+                    }
+                }
+                catch { }
 
-                    string label = Safe(() => m.DisplayName);
-                    if (string.IsNullOrEmpty(label)) label = Safe(() => m.displayName);
-                    if (string.IsNullOrEmpty(label)) label = kv.Key;
-                    label = CleanLabel(label);
+                // 1. Resolve the demo card.
+                MapSo demo = Resolve(cat, DemoKey);
+                if (demo == null)
+                {
+                    if (!_warnedMissing)
+                    {
+                        _warnedMissing = true;
+                        try { Plugin.Logger.LogWarning("DemoCard: demo map not found in catalog (key " + DemoKey + ")"); } catch { }
+                    }
+                    return;
+                }
 
-                    rows.Add(new MapRow { Key = kv.Key, Label = label });
+                // 2. Style it like the Trashlands card - only touch a value
+                //    that actually differs (idempotent, no-op once done).
+                try
+                {
+                    if (demo.displayName != DemoTitle)
+                    {
+                        try { demo.displayName = DemoTitle; } catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    if (demo.sourceType != MapSourceType.Story)
+                    {
+                        try { demo.sourceType = MapSourceType.Story; } catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    if (!demo.isDiscoverable)
+                    {
+                        try { demo.isDiscoverable = true; } catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    if (ReferenceEquals(demo.previewImage, null))
+                    {
+                        var trash = Resolve(cat, TrashlandsKey);
+                        if (trash != null)
+                        {
+                            var img = trash.previewImage;
+                            if (!ReferenceEquals(img, null)) demo.previewImage = img;
+                        }
+                    }
+                }
+                catch { }
+
+                // 2b. One-shot diagnostic: what the card's name fields hold
+                //     after styling (tells us which label the picker path
+                //     is likely to render).
+                if (!_diagDone)
+                {
+                    _diagDone = true;
+                    try
+                    {
+                        string dn = null, dnCap = null, loc = null;
+                        try { dn = demo.displayName; } catch { }
+                        try { dnCap = demo.DisplayName; } catch { }
+                        try { loc = demo.LocalizedDisplayName.GetLocalizedString(); } catch { }
+                        try { Plugin.Logger.LogInfo("DemoCard diag: displayName='" + dn + "' DisplayName='" + dnCap + "' localized='" + loc + "'"); } catch { }
+                    }
+                    catch { }
+                }
+
+                // 3. Place the card right after the Trashlands card (2nd
+                //    slot; index 1 if Trashlands itself is missing). Insert
+                //    or move only when the slot is actually wrong.
+                bool moved = false;
+                var list = cat.menuMaps;
+                if (list != null)
+                {
+                    int n = 0;
+                    try { n = list.Count; } catch { }
+                    int demoIdx = -1;
+                    int trashIdx = -1;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (demoIdx >= 0 && trashIdx >= 0) break;
+                        MapSo m = null;
+                        try { m = list[i]; } catch { continue; }
+                        if (m == null) continue;
+                        string k = null;
+                        try { k = m.PrimaryKey; } catch { }
+                        bool isDemo = ReferenceEquals(m, demo) || (k == DemoKey);
+                        if (isDemo)
+                        {
+                            if (demoIdx < 0) demoIdx = i;
+                        }
+                        else if (k == TrashlandsKey && trashIdx < 0)
+                        {
+                            trashIdx = i;
+                        }
+                    }
+                    int target = (trashIdx >= 0) ? trashIdx + 1 : 1;
+                    if (demoIdx < 0)
+                    {
+                        try
+                        {
+                            int at = (target < n) ? target : n;
+                            list.Insert(at, demo);
+                            moved = true;
+                        }
+                        catch { }
+                    }
+                    else if (demoIdx != target)
+                    {
+                        try
+                        {
+                            list.RemoveAt(demoIdx);
+                            int at = target;
+                            int c2 = 0;
+                            try { c2 = list.Count; } catch { }
+                            if (at > c2) at = c2;
+                            list.Insert(at, demo);
+                            moved = true;
+                        }
+                        catch { }
+                    }
+                }
+
+                // 4. Renumber sortOrder 0..n-1 in the final display order so
+                //    list order and sort key always agree (Trashlands/Winter
+                //    can't be "squeezed" - contiguous renumber is the only
+                //    reliable move). Writes only when a value actually
+                //    differs, so it is a no-op once stable.
+                try
+                {
+                    var menu = cat.menuMaps;
+                    if (menu != null)
+                    {
+                        int c = 0;
+                        try { c = menu.Count; } catch { }
+                        for (int i = 0; i < c; i++)
+                        {
+                            MapSo m = null;
+                            try { m = menu[i]; } catch { continue; }
+                            if (m == null) continue;
+                            int cur = -1; // -1 = could not read; force write
+                            try { cur = m.sortOrder; } catch { }
+                            if (cur != i)
+                            {
+                                try { m.sortOrder = i; } catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                // 5. Belt and braces: keep the key resolvable by id too.
+                try
+                {
+                    var dict = cat.mapsByPrimaryKey;
+                    if (dict != null)
+                    {
+                        bool has = false;
+                        try { has = dict.ContainsKey(DemoKey); } catch { }
+                        if (!has) dict[DemoKey] = demo;
+                    }
+                }
+                catch { }
+
+                // 6. Log once per actual placement change (insert or move);
+                //    silent once the card is already in its slot.
+                if (moved && !_announced)
+                {
+                    _announced = true;
+                    try { Plugin.Logger.LogInfo("DemoCard: '" + DemoTitle + "' card positioned after Trashlands in the native picker"); } catch { }
                 }
             }
             catch (Exception e)
             {
-                Plugin.Logger.LogWarning("map list: " + e.Message);
+                try { Plugin.Logger.LogWarning("DemoCard: " + e.Message); } catch { }
+            }
+            finally
+            {
+                _running = false;
+            }
+        }
+
+        private static void OnCatalogChanged()
+        {
+            // A rebuild replaces menuMaps; re-run Ensure (re-entry
+            // guarded). Reset the announcement so a re-injection is
+            // reported once, then silent again.
+            _announced = false;
+            try { Tick(); } catch { }
+        }
+
+        // rev15.7: slim Unload cleanup (pattern ported from PgoTracker
+        // PR #1). Detach exactly what Ensure() attached: the
+        // CatalogChanged subscription (with the SAME delegate instance -
+        // remove with a different instance would silently no-op) and the
+        // card's slot in the picker's menuMaps. Cosmetic styling
+        // (display name etc.) is left alone - harmless after the card is
+        // out of the list, and the original values are unknown. A
+        // re-enabled plugin re-runs Ensure() and re-injects.
+        internal static void Remove()
+        {
+            if (_subscribed != null)
+            {
+                try { _subscribed.remove_CatalogChanged(ChangedHandler()); } catch { }
+                _subscribed = null;
             }
 
-            // The requirement is "full game first, demo second". A plain
-            // alphabetical sort over the catalog labels gets this wrong (the
-            // demo label sorts before the full map's), so order by demo rank
-            // first and only break ties alphabetically.
-            rows.Sort((a, b) =>
+            try
             {
-                int d = DemoRank(a) - DemoRank(b);
-                if (d != 0) return d;
-                return string.CompareOrdinal(a.Label, b.Label);
-            });
-            // One-time dump of the actual rows so label/order questions are
-            // self-diagnosing in future versions.
-            for (int i = 0; i < rows.Count; i++)
-            {
-                Plugin.Logger.LogInfo("NativeRow: row " + i + ": \"" +
-                    rows[i].Label + "\" (" + rows[i].Key + ")");
-            }
-            _rowsCatalog = cat;
-            _rows = rows;
-            return rows;
-        }
-
-        private static string Safe(Func<string> f)
-        {
-            try { return f(); } catch { return null; }
-        }
-
-        // Demo maps (key or label contains "demo", case-insensitive) always
-        // rank after non-demo maps, regardless of the catalog labels.
-        private static int DemoRank(MapRow r)
-        {
-            bool demo =
-                (r.Key != null && r.Key.IndexOf("demo", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (r.Label != null && r.Label.IndexOf("demo", StringComparison.OrdinalIgnoreCase) >= 0);
-            return demo ? 1 : 0;
-        }
-
-        // The catalog names carry a "(Story)" token that makes the dropdown
-        // text cramped and hard to read (e.g. "THE TRASHLANDS (STORY) (DEMO)").
-        // Drop any parenthesized group whose trimmed contents are exactly
-        // "story" (case-insensitive) and tidy the resulting spacing. Everything
-        // else - including "(Demo)" - is left untouched.
-        private static string CleanLabel(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return s;
-            var sb = new System.Text.StringBuilder(s.Length);
-            int i = 0;
-            int n = s.Length;
-            while (i < n)
-            {
-                char c = s[i];
-                if (c == '(')
+                MapCatalog cat = null;
+                try { cat = Maps.GetCatalog(); } catch { }
+                if (cat != null)
                 {
-                    int close = s.IndexOf(')', i + 1);
-                    if (close > i)
+                    var list = cat.menuMaps;
+                    if (list != null)
                     {
-                        string inner = s.Substring(i + 1, close - i - 1).Trim();
-                        if (inner.Equals("story", StringComparison.OrdinalIgnoreCase))
+                        MapSo demo = Resolve(cat, DemoKey);
+                        int n = 0;
+                        try { n = list.Count; } catch { }
+                        for (int i = 0; i < n; i++)
                         {
-                            i = close + 1; // skip the whole "(story)"
-                            continue;
+                            MapSo m = null;
+                            try { m = list[i]; } catch { continue; }
+                            if (m == null) continue;
+                            string k = null;
+                            try { k = m.PrimaryKey; } catch { }
+                            if (ReferenceEquals(m, demo) || k == DemoKey)
+                            {
+                                try { list.RemoveAt(i); } catch { }
+                                break;
+                            }
                         }
                     }
                 }
-                sb.Append(c);
-                i++;
             }
-            string r = sb.ToString();
-            while (r.Contains("  ")) r = r.Replace("  ", " ");
-            return r.Trim();
+            catch { }
+
+            // Reset the one-shot flags so a re-enable re-announces and
+            // re-runs the diagnostic exactly once.
+            _warnedMissing = false;
+            _announced = false;
+            _diagDone = false;
         }
     }
 
@@ -2919,6 +666,14 @@ namespace DemoMapSwitcher
                     if (_checker != null || _colliders.Count > 0)
                     {
                         Plugin.Logger.LogInfo("EndCake: end zone gone (scene change) - cache cleared");
+                        // rev15.7: FALLBACK trigger. A demo win may bypass
+                        // GameEndManager (its IsGameEnded never flips), in
+                        // which case the end zone being destroyed IS the
+                        // win signal. Fireworks self-gates everything:
+                        // config, "a demo scene armed" evidence, and the
+                        // one-shot latch (a scene that already fired from
+                        // the primary path cannot fire again here).
+                        try { Fireworks.ActivateFallback(); } catch { }
                         _checker = null; _colliders.Clear(); _applied = false; _dumped = false;
                         _warned = 0;
                     }
@@ -3172,33 +927,173 @@ namespace DemoMapSwitcher
         private static bool _done;
         private static MonoBehaviour _sceneRef;
 
-        // Find and activate the Endcake celebration objects (FireworkDirector,
-        // CakeDirector). Called from
-        // GameDudeFix._hookCompleted (already gated to the star challenge).
-        // Fully try/catch'd: a failure just logs.
+        // rev15.7: authoritative win-flag source. EHS.GameEndManager is
+        // dumper-verified: base NetworkBehaviour (a MonoBehaviour, so
+        // FindObjectOfType<..>(true) compiles), public
+        // GameEndDataSyncVar (SyncVar<GameEndData>), public .Value,
+        // public IsGameEnded. Cached; re-found when the object dies.
+        private static EHS.GameEndManager _gameEndMgr;
+        // rev15.7: IsGameEnded baseline captured when a scene first arms.
+        // The celebration fires on the edge FROM this baseline - a scene
+        // that loads with a stale "already ended" flag must NOT fire at
+        // load (the rev8 failure mode: playersInside non-empty at load).
+        private static bool _armBaselineEnded;
+        // rev15.7: "a demo scene armed since (re)load" evidence, kept as a
+        // plain bool because the armed checker reference is DEAD (fake
+        // null) by the time the CakeFix fallback observes the zone gone.
+        private static bool _armedScene;
+
+        // rev15.7: Unload cleanup (PgoTracker PR #1 slim pattern) - drop
+        // the one-shot latch and the caches so a re-enabled plugin
+        // re-arms cleanly from scratch.
+        internal static void ResetUnload()
+        {
+            _done = false;
+            _sceneRef = null;
+            _attemptedFor = null;
+            _armedLoggedFor = null;
+            _gameEndMgr = null;
+            _armBaselineEnded = false;
+            _baselineFor = null;
+            _armedScene = false;
+        }
+
+        // Find and FIRE the Endcake celebration (FireworkDirector /
+        // CakeDirector PlayableDirectors).
+        //
+        // rev15.7: SetActive(true) does NOT start PlayableDirector
+        // playback (root cause #2 - the rev12 "activated" log was real
+        // but nothing played). Playback is now driven explicitly:
+        //   tier 1  EHS.GameEndCakeSequence.PlayDirectors() - the game's
+        //           own sequence player (public, dumper-verified; plays
+        //           its directors[] array).
+        //   tier 2  the sequence's public directors array, one by one:
+        //           PlayableDirector.Play() (no-arg, public).
+        //   tier 3  the rev12 Endcake anchor walk + SetActive (last
+        //           resort).
+        // ONE "activated" log line names the path that fired
+        // (PlayDirectors / Play / SetActive).
+        //
+        // Called from Fireworks.Poll (win-flag edge - PRIMARY),
+        // CakeFix (end-zone-gone - FALLBACK) and GameDudeFix's star
+        // Completed hook (secondary OR). Fully try/catch'd.
         internal static void Activate()
+        {
+            MonoBehaviour checker = null;
+            try { checker = DemoGate.GetDemoChecker(); } catch { }
+            if (checker == null) return; // menus - nothing to do
+            ActivateCore(checker);
+        }
+
+        // rev15.7: fallback entry for the CakeFix "end zone gone" branch.
+        // By that moment the checker is already dead - the live lookup
+        // just failed (CakeFix's own branch condition), so any reference
+        // we could pass as scene identity would be fake-null; none is
+        // passed. Gates that remain: the config gate (inside
+        // ActivateCore) and the "a demo scene armed" evidence, which
+        // doubles as the one-shot latch: Poll sets it when a scene arms,
+        // and EVERY successful activation consumes it (sets it false).
+        // Result: a plain menu quit (no scene ever armed) cannot
+        // celebrate; a scene that already fired from the primary path
+        // cannot fire again from the fallback; the NEXT scene's arm
+        // re-sets it, so it can fire again. No object-lifetime
+        // dependence at all.
+        internal static void ActivateFallback()
+        {
+            try
+            {
+                if (!_armedScene) return; // no demo scene armed since (re)load
+            }
+            catch { }
+            ActivateCore(null);
+        }
+
+        private static void ActivateCore(MonoBehaviour checker)
         {
             try
             {
                 if (!DemoGate.DemoSelected()) return;
 
-                MonoBehaviour checker = null;
-                try { checker = DemoGate.GetDemoChecker(); } catch { }
-                if (checker == null) return; // menus - nothing to do
-
                 // v1.1.0 rev13: one-shot run-end verification summary
                 // (log only, no game-state change). Fires here because
-                // Activate is the single funnel both run-end triggers
-                // pass through (cake reach in Poll, star completion in
-                // GameDudeFix's hook), once per scene. TotalFix self-
-                // gates (demo config + _summaryLogged latch + discovery
-                // state), so a call on the wrong scene is a no-op.
+                // ActivateCore is the single funnel every run-end trigger
+                // passes through, once per scene. TotalFix self-gates
+                // (demo config + _summaryLogged latch + discovery state),
+                // so a call on the wrong scene is a no-op.
                 try { TotalFix.LogRunEndSummary(); } catch { }
 
+                // One-shot per scene: fired for a still-alive scene?
                 if (_done)
                 {
-                    if (ReferenceEquals(_sceneRef, checker)) return; // already fired this scene
-                    _done = false; // scene changed (new checker instance) - re-arm
+                    if (_sceneRef != null) return; // already fired this scene
+                    _done = false;                 // old scene is gone - re-arm
+                }
+
+                // rev15.7 tier 1: the game's OWN sequence player.
+                // EHS.GameEndCakeSequence (dumper-verified: base
+                // MonoBehaviour, public PlayDirectors(), public directors
+                // array) is what the game calls on a real win to play the
+                // cake + fireworks directors. SetActive(true) alone NEVER
+                // starts PlayableDirector playback (root cause #2 of the
+                // rev12 "activated but nothing played" bug), so playback
+                // is driven explicitly - starting with the game's path.
+                EHS.GameEndCakeSequence seq = null;
+                try { seq = UnityEngine.Object.FindObjectOfType<EHS.GameEndCakeSequence>(true); } catch { }
+
+                if (seq != null)
+                {
+                    try
+                    {
+                        seq.PlayDirectors();
+                        _done = true;
+                        _sceneRef = checker;
+                        _armedScene = false; // consume the per-scene latch
+                        Plugin.Logger.LogInfo("EndCake: celebration activated via GameEndCakeSequence.PlayDirectors()");
+                        return;
+                    }
+                    catch (Exception e)
+                    {
+                        try { Plugin.Logger.LogWarning("EndCake: PlayDirectors() failed (" + e.Message + "); trying directors[] Play()"); } catch { }
+                    }
+
+                    // rev15.7 tier 2: the sequence's public directors
+                    // array, played one by one (PlayableDirector.Play()
+                    // no-arg, public; Il2CppReferenceArray Length/indexer
+                    // are public interop members).
+                    int playOk = 0;
+                    int n = 0;
+                    try { n = seq.directors.Length; } catch { n = 0; }
+                    for (int i = 0; i < n; i++)
+                    {
+                        UnityEngine.Playables.PlayableDirector pd = null;
+                        try { pd = seq.directors[i]; } catch { }
+                        if (pd == null) continue;
+                        try
+                        {
+                            pd.Play();
+                            playOk++;
+                        }
+                        catch { }
+                    }
+                    if (playOk > 0)
+                    {
+                        _done = true;
+                        _sceneRef = checker;
+                        _armedScene = false; // consume the per-scene latch
+                        Plugin.Logger.LogInfo("EndCake: celebration activated via " + playOk +
+                            " director(s) Play()");
+                        return;
+                    }
+                    try { Plugin.Logger.LogWarning("EndCake: PlayDirectors() and directors[] Play() failed; falling through to the SetActive walk"); } catch { }
+                }
+
+                // rev15.7 tier 3: the rev12 Endcake anchor walk +
+                // SetActive (last resort - needs the live checker, so the
+                // fallback path can never reach it).
+                if (checker == null)
+                {
+                    Plugin.Logger.LogWarning("EndCake: all celebration paths failed (no live checker for the SetActive walk)");
+                    return;
                 }
 
                 // 1) Anchor: walk up from the checker to the "Endcake" node.
@@ -3264,8 +1159,9 @@ namespace DemoMapSwitcher
                 }
                 _done = true;
                 _sceneRef = checker;
+                _armedScene = false; // consume the per-scene latch
                 Plugin.Logger.LogInfo("EndCake: " + okCount + "/" + fw.Count +
-                    " celebration director(s) activated");
+                    " celebration director(s) activated (SetActive path)");
             }
             catch (Exception e)
             {
@@ -3348,7 +1244,6 @@ namespace DemoMapSwitcher
         // diagnostic line explains why.
         private static System.Reflection.MethodInfo _isLocal;
         private static bool _isLocalResolved;
-        private static bool _noSigLogged;
 
         private static void ResolveIsLocal()
         {
@@ -3423,7 +1318,6 @@ namespace DemoMapSwitcher
         private static System.Reflection.PropertyInfo _rbProp;
         private static System.Reflection.PropertyInfo _pcProp;
         private static bool _localPlayerResolved;
-        private static bool _noLocalPropLogged;
 
         private static void ResolveLocalPlayer()
         {
@@ -3505,6 +1399,32 @@ namespace DemoMapSwitcher
             return false;
         }
 
+        // rev15.7: per-scene IsGameEnded baseline (captured on the first
+        // observation of each checker instance). A scene that LOADS with
+        // the flag already true must not fire at load (the rev8 failure
+        // mode); only an edge FROM the captured baseline fires.
+        private static MonoBehaviour _baselineFor;
+
+        // rev15.7: PRIMARY trigger - the game's own authoritative win
+        // flag. EHS.GameEndManager (dumper-verified: base
+        // NetworkBehaviour, i.e. a MonoBehaviour, so
+        // FindObjectOfType<..>(true) compiles) exposes the PUBLIC
+        // GameEndDataSyncVar (SyncVar<GameEndData>) whose public .Value
+        // has the public IsGameEnded bool. The celebration fires on the
+        // false -> true edge - the exact moment the game registers the
+        // win, before any scene transition.
+        //
+        // The rev8-12 geometry gates (playersInside entry scan, local-
+        // player position vs. the captured win volume) are retired as a
+        // trigger: the playtest proved the demo's playersInside entry is
+        // a non-moving lobby/server placeholder (zero ProxWatch ENTER
+        // lines, "none local" all run) and the position gate never
+        // opened, while the game's own win still fired. The helpers
+        // remain (ProxWatch reuses LocalPlayerPos) but nothing here
+        // calls them.
+        //
+        // Polled EVERY FRAME from Behaviour.Update, cheap when quiet:
+        // config check, checker reference, one SyncVar bool read.
         internal static void Poll()
         {
             try
@@ -3518,56 +1438,50 @@ namespace DemoMapSwitcher
                 MonoBehaviour checker = null;
                 try { checker = DemoGate.GetDemoChecker(); } catch { }
                 if (checker == null) return;          // menus or non-demo map - nothing to do
-                if (ReferenceEquals(_attemptedFor, checker)) return; // already attempted this scene
+                if (ReferenceEquals(_attemptedFor, checker)) return; // already fired this scene
 
-                // rev12: ONE self-explaining line per scene instance,
-                // then silence until "reached" or a failure. (The rev10
-                // 1 Hz "waiting" line fired every second forever -
-                // haveLocal is true on any map, so the old condition
-                // never went quiet.)
+                // ONE self-explaining line per scene instance, then
+                // silence until the win (the rev10 1 Hz "waiting" line
+                // fired every second forever; this is the one-shot
+                // version). Also sets the "a demo scene armed" evidence
+                // the CakeFix fallback checks before it may fire.
                 if (!ReferenceEquals(_armedLoggedFor, checker))
                 {
                     _armedLoggedFor = checker;
-                    try { Plugin.Logger.LogInfo("EndCake: armed (waiting for the local player to reach the cake)"); } catch { }
+                    _armedScene = true;
+                    try { Plugin.Logger.LogInfo("EndCake: armed (waiting for the win flag)"); } catch { }
                 }
 
-                // rev11: PRIMARY - the local player's own position inside
-                // the (1.8x expanded) captured win volume. SECONDARY -
-                // the rev10 entry scan on playersInside. Either one opens
-                // the gate; any failure keeps it closed.
-                bool haveLocal = LocalPlayerPos(out Vector3 lpPos);
-
-                if (haveLocal &&
-                    new Bounds(CakeFix.WinCenter, CakeFix.WinSize * 1.8f).Contains(lpPos))
+                // Cached manager (re-found when the object dies on a
+                // scene change); FindObjectOfType<..>(true) includes
+                // inactive objects.
+                if (_gameEndMgr == null)
                 {
-                    _attemptedFor = checker;
-                    try { Plugin.Logger.LogInfo("EndCake: reached (local player at cake, pos=" + lpPos + ")"); } catch { }
-                    Activate();
+                    try { _gameEndMgr = UnityEngine.Object.FindObjectOfType<EHS.GameEndManager>(true); } catch { }
+                }
+                if (_gameEndMgr == null) return; // not spawned yet - again next frame
+
+                bool ended = false;
+                try { ended = _gameEndMgr.GameEndDataSyncVar.Value.IsGameEnded; } catch { return; }
+
+                // First observation of THIS scene instance: capture the
+                // flag as-is and wait for an edge. A stale "already
+                // ended" state at load must NOT fire the celebration.
+                if (!ReferenceEquals(_baselineFor, checker))
+                {
+                    _baselineFor = checker;
+                    _armBaselineEnded = ended;
                     return;
                 }
-                if (AnyLocalInside(checker))
-                {
-                    _attemptedFor = checker;
-                    try { Plugin.Logger.LogInfo("EndCake: reached (playersInside entry is local)"); } catch { }
-                    Activate();
-                    return;
-                }
+                if (ended == _armBaselineEnded) return; // no edge - stay quiet
 
-                // Diagnostic only (1 Hz): a stuck gate self-explains in
-                // the next run's log. Never fires the celebration.
-                ResolveIsLocal();
-                ResolveLocalPlayer();
-                if (_isLocal == null && !_noSigLogged)
-                {
-                    _noSigLogged = true;
-                    try { Plugin.Logger.LogInfo("EndCake: IsLocalPlayer not found on EHS.PlayerRef at runtime - entry signal disabled"); } catch { }
-                }
-                if (_localPlayerProp == null && !_noLocalPropLogged)
-                {
-                    _noLocalPropLogged = true;
-                    try { Plugin.Logger.LogInfo("EndCake: LocalPlayer property not found on EHS.PlayerRef at runtime - position signal disabled"); } catch { }
-                }
-                return;                            // player not at the cake yet - stay quiet
+                _armBaselineEnded = ended;
+                if (!ended) return; // true -> false: run reset - re-armed, no fire
+
+                // false -> true: THE WIN. Fire exactly now, one-shot.
+                _attemptedFor = checker;
+                try { Plugin.Logger.LogInfo("EndCake: win flag set (IsGameEnded false -> true) - firing celebration"); } catch { }
+                Activate();
             }
             catch { }
         }
@@ -3621,9 +1535,10 @@ namespace DemoMapSwitcher
     // that tuned result in as constants (ZonePos/ZoneRot/ZoneScale) - no
     // tuner UI, no config.
     //
-    // Gate: DemoGate.DemoSelected() (config key contains "demo"). On the story map
-    // the gate is closed; Tick() and Frame() each do one cheap check and
-    // return.
+    // Gate: rev17 - DemoGate.DemoSelected() AND the demo-only Endcake checker
+    // (GetDemoChecker(); the config key alone is stuck open because the game's
+    // picker never writes it). On the story map the gate is closed; Tick()
+    // does one cheap check and returns.
     //
     // One-shot: finds the Transform once per scene load, writes position and
     // rotation once, then re-snaps (read-only per tick) if the game drifts it.
@@ -3775,7 +1690,11 @@ namespace DemoMapSwitcher
         {
             try
             {
-                if (!DemoGate.DemoSelected())
+                // rev17: scene-verified gate. The config key alone is stuck
+                // open (the game's picker never writes SelectedMap) - without
+                // the demo checker this module was force-snapping the FULL
+                // map's GameDude to the demo star position every tick.
+                if (!DemoGate.DemoSelected() || DemoGate.GetDemoChecker() == null)
                 {
                     if (_held != null)
                     {
@@ -5068,7 +2987,9 @@ namespace DemoMapSwitcher
         internal static void Tick()
         {
             bool gate = false;
-            try { gate = DemoGate.DemoSelected(); } catch { }
+            // rev17: scene-verified (the config key alone is stuck open on
+            // the full map - see TotalFix.GateOpen).
+            try { gate = DemoGate.DemoSelected() && DemoGate.GetDemoChecker() != null; } catch { }
             if (!gate)
             {
                 _gatePrev = false;
@@ -5377,8 +3298,18 @@ namespace DemoMapSwitcher
     // Self-heals: if the game ever re-grows the lists, we trim again.
     internal static class TotalFix
     {
-        private const int TargetCoins = 10;
+        // rev16: keep ALL 13 scene coins. The playtest report said "3
+        // coins are missing in playground" - the trim to 10 hid them.
+        // With total <= TargetCoins, TrimCoins() early-returns (no
+        // hidden coins, no list reassign, no re-trim loop) and the HUD
+        // reads the game's own 13/13 via SyncHud.
+        private const int TargetCoins = 13;
         private const int TargetChallenges = 5;
+        // rev18: the scene keeps all 13 coins (TargetCoins), but the
+        // DISPLAYED coin denominator is capped at 10 - the user's call:
+        // "cap the hud at 10". The list and the collectible coins are
+        // untouched; only the number the HUD text shows is capped.
+        private const int HudCoinCap = 10;
 
         private static EHS.CollectibleCoinsManager _coins;
         private static EHS.Interactables.NpcChallengeManager _chall;
@@ -5398,6 +3329,8 @@ namespace DemoMapSwitcher
         private static bool _starTrimWarned;
         // v1.1.0: one INFO per session on the first successful HUD push.
         private static bool _hudFirstLogged;
+        // rev18: one INFO per session noting the coin HUD cap (13 -> 10).
+        private static bool _hudCapLogged;
 
         // v1.1.0 rev8: trim-independent numerator sources.
         // _coinBaseline: the all-time persisted TotalCollectedCoins,
@@ -5445,7 +3378,9 @@ namespace DemoMapSwitcher
             try
             {
                 bool demo = false;
-                try { demo = DemoGate.DemoSelected(); } catch { }
+                // rev17: scene-verified (config key alone is stuck open on
+                // the full map - see TotalFix.GateOpen).
+                try { demo = DemoGate.DemoSelected() && DemoGate.GetDemoChecker() != null; } catch { }
                 if (!demo) return;
                 _selfChallenges++;
                 if (id != null && id.Length > 0 && _completedIds.Count < 8)
@@ -5563,15 +3498,23 @@ namespace DemoMapSwitcher
             catch (Exception e) { Warn("tick: " + e.Message); }
         }
 
-        // The config-selected map must be the demo one. The managers are
-        // scene objects, so they only exist once a map scene is loaded;
-        // on the story map the config check above is already false, so
-        // its managers are never reached. v1.1.0: shared with the other
-        // modules via DemoGate.
+        // rev17: the gate must be SCENE-VERIFIED, not just the config key.
+        // The card picker is the game's own UI and never writes SelectedMap,
+        // so DemoSelected() (config contains "demo") is true on EVERY map -
+        // on the full Trashlands run this module was trimming the full map's
+        // challenges (reassigning the list + SetActive(false) on 11 roots,
+        // incl. the elephant box), hiding its coins, and rewriting its HUD.
+        // The demo-only Endcake checker (GetDemoChecker; null on full maps)
+        // is the real "demo scene is loaded" signal - same pattern AchFix
+        // already uses. The config key stays the user's master enable.
         private static bool GateOpen()
         {
             bool open = false;
-            try { open = DemoGate.DemoSelected(); } catch { }
+            try
+            {
+                open = DemoGate.DemoSelected() && DemoGate.GetDemoChecker() != null;
+            }
+            catch { }
             return open;
         }
 
@@ -5815,6 +3758,104 @@ namespace DemoMapSwitcher
                 }
             }
 
+            // rev18: the elephant challenge MUST also survive the trim -
+            // user-verified "ms elephant is part of the real demo map but
+            // gingerbread fred is not". In rev17 the star swap above evicted
+            // it (log: "swapped out 3dd718a6"). Same mechanics as the star
+            // swap: if the elephant is not in keep, swap it in for the
+            // farthest kept box - the star itself is protected. Located by
+            // GameObject name (proven readable at trim time,
+            // "InteractableNPC_MsElephant") with the PersistentId prefix as
+            // fallback - IL2CPP reference identity is unreliable.
+            bool elepForced = false;
+            EHS.Interactables.NpcChallengeController elep = null;
+            string elepId = null;
+            for (int i = 0; i < total && elep == null; i++)
+            {
+                EHS.Interactables.NpcChallengeController c = null;
+                string id = null;
+                try { c = list[i]; } catch { continue; }
+                if (c == null) continue;
+                bool isEle = false;
+                string nm = null;
+                try { nm = c.gameObject.name; } catch { }
+                if (nm != null && nm.IndexOf("Elephant", System.StringComparison.OrdinalIgnoreCase) >= 0) isEle = true;
+                if (!isEle)
+                {
+                    try { id = c.PersistentId; } catch { }
+                    if (id != null && id.StartsWith("3dd718a6")) isEle = true;
+                }
+                if (isEle)
+                {
+                    elep = c;
+                    if (id == null) { try { id = c.PersistentId; } catch { } }
+                    elepId = id;
+                }
+            }
+            if (elep != null)
+            {
+                bool elepInKeep = false;
+                if (elepId != null)
+                {
+                    for (int i = 0; i < keep.Count && !elepInKeep; i++)
+                    {
+                        string kid = null;
+                        try { kid = keep[i].PersistentId; } catch { }
+                        if (kid != null && kid == elepId) elepInKeep = true;
+                    }
+                }
+                if (elepInKeep)
+                {
+                    Plugin.Logger.LogInfo("Counters: elephant challenge " + (elepId ?? "null") + " already in the kept set");
+                }
+                else if (keep.Count > 1)
+                {
+                    // Farthest kept box wins the eviction (keep is built
+                    // nearest-first, so the farthest sits last - same as the
+                    // star swap). A box without a computable center ranks
+                    // as farthest (d = MaxValue), consistent with the
+                    // selection sort above.
+                    int evictIdx = -1;
+                    float evictD = -1f;
+                    for (int i = 0; i < keep.Count; i++)
+                    {
+                        string kid = null;
+                        try { kid = keep[i].PersistentId; } catch { }
+                        if (starId != null && kid != null && kid == starId) continue; // star is protected
+                        float cd = float.MaxValue;
+                        Vector3 bc = new Vector3(0f, 0f, 0f);
+                        Vector3 bs = new Vector3(0f, 0f, 0f);
+                        if (GameDudeFix.ZoneBoxOf(keep[i], out bc, out bs))
+                        {
+                            float dx = bc.x - refPos.x;
+                            float dy = bc.y - refPos.y;
+                            float dz = bc.z - refPos.z;
+                            cd = Mathf.Sqrt(dx * dx + dy * dy + dz * dz);
+                        }
+                        if (cd > evictD)
+                        {
+                            evictD = cd;
+                            evictIdx = i;
+                        }
+                    }
+                    if (evictIdx >= 0)
+                    {
+                        EHS.Interactables.NpcChallengeController dropped = null;
+                        string droppedId = null;
+                        try { dropped = keep[evictIdx]; } catch { }
+                        if (dropped != null)
+                        {
+                            try { droppedId = dropped.PersistentId; } catch { }
+                        }
+                        keep[evictIdx] = elep;
+                        elepForced = true;
+                        Plugin.Logger.LogInfo("Counters: elephant challenge forced into kept "
+                            + TargetChallenges + " (id=" + (elepId ?? "null") + ", swapped out "
+                            + (droppedId ?? "null") + ") - the trim would have dropped it");
+                    }
+                }
+            }
+
             // v1.1.0 safety net: the star challenge must be one of the kept
             // boxes. GameDudeFix (Stage 2) moves the star's stay-zone onto
             // the star, so its box center sits at StarTarget and it should
@@ -5895,7 +3936,8 @@ namespace DemoMapSwitcher
             try { _chall.challenges = keep; }
             catch (Exception e) { Warn("challenge assign: " + e.Message); return false; }
             Plugin.Logger.LogInfo("Counters: challenge trim applied (nearest " + TargetChallenges + " boxes"
-                + (starForced ? ", star forced in" : "") + gap + "): kept [" + kept + "] trimmed [" + trimmed + "]");
+                + (starForced ? ", star forced in" : "")
+                + (elepForced ? ", elephant forced in" : "") + gap + "): kept [" + kept + "] trimmed [" + trimmed + "]");
             // rev15.1: one-shot diagnostic roster (diagnostic build only).
             // Trim-time only, zero 1 Hz output: logs every controller's
             // identity (name) plus trigger/active states so the dead
@@ -6062,7 +4104,18 @@ namespace DemoMapSwitcher
                         if (total >= 0)
                         {
                             coinNum = num;
-                            coinTotal = total;
+                            // rev18: cap the DISPLAYED coin denominator at 10.
+                            // All 13 coins stay in the scene and in the
+                            // manager's list (TargetCoins); only the number
+                            // the HUD text shows is capped ("cap the hud at 10").
+                            coinTotal = total < HudCoinCap ? total : HudCoinCap;
+                            if (coinNum > coinTotal) coinNum = coinTotal;
+                            if (total > HudCoinCap && !_hudCapLogged)
+                            {
+                                _hudCapLogged = true;
+                                try { Plugin.Logger.LogInfo("Counters: HUD coin total capped at "
+                                    + HudCoinCap + " (scene keeps " + total + " coins)"); } catch { }
+                            }
                         }
                     }
                 }
@@ -6330,6 +4383,190 @@ namespace DemoMapSwitcher
         }
     }
 
+    // rev16-diag: ONE-SHOT spatial dump on ANY Trashlands scene (demo or
+    // full). Read-only - never moves or hides anything.
+    //
+    // Own discovery path: TotalFix's manager discovery sits behind the
+    // demo gate (TotalFix.Tick bails on the full map before finding
+    // anything), so Diag resolves the challenge manager itself - the
+    // same 1 s-throttled FindObjectOfType idiom, fake-null liveness
+    // check, cached afterwards.
+    //
+    // One-shot latch: selected map key + challenge count + id set. The
+    // config key changes whenever the player picks a different card, so
+    // demo and full each dump once even if both scenes carry the same
+    // challenge ids. Ids and count never change mid-scene (NPCs move,
+    // ids don't), so a moving NPC can't re-trigger the dump - zero 1 Hz
+    // spam by construction.
+    //
+    // Full-map mode also arms the ProxWatch ENTER/LEAVE logger for ALL
+    // boxes (log-only, event-driven). Demo mode leaves the kept-box
+    // capture to TotalFix, exactly as before.
+    //
+    // Every interop read is try/catch'd; a failing read degrades to
+    // "n/a" and never kills the dump.
+    internal static class Diag
+    {
+        private static EHS.Interactables.NpcChallengeManager _mgr;
+        private static float _lastFind = -999f;
+        private static string _latch;
+
+        private static string F(Vector3 v)
+        {
+            return "(" + v.x.ToString("F1") + ", " + v.y.ToString("F1") + ", " + v.z.ToString("F1") + ")";
+        }
+
+        internal static void Poll()
+        {
+            try
+            {
+                // 1) Manager: cache + fake-null liveness, then 1 s-
+                //    throttled discovery.
+                EHS.Interactables.NpcChallengeManager mgr = null;
+                if (_mgr != null)
+                {
+                    bool alive = true;
+                    try { alive = !(_mgr == null); } catch { }
+                    if (!alive) _mgr = null;
+                    else mgr = _mgr;
+                }
+                if (mgr == null)
+                {
+                    float now;
+                    try { now = Time.time; } catch { return; }
+                    if (now - _lastFind < 1f) return;
+                    _lastFind = now;
+                    try
+                    {
+                        mgr = UnityEngine.Object.FindObjectOfType<EHS.Interactables.NpcChallengeManager>(true);
+                    }
+                    catch { }
+                    if (mgr != null) _mgr = mgr;
+                }
+                if (mgr == null)
+                {
+                    // Menus (no map scene): drop the latch so the next
+                    // scene load re-dumps.
+                    _latch = null;
+                    return;
+                }
+
+                // 2) One-shot latch: selected map key + count + ids.
+                Il2CppSystem.Collections.Generic.List<EHS.Interactables.NpcChallengeController> list = null;
+                try { list = mgr.challenges; } catch { }
+                int n = 0;
+                try { n = (list == null) ? 0 : list.Count; } catch { }
+                if (list == null || n == 0) return; // still loading; retry next tick
+                string sel = null;
+                try { sel = Plugin.SelectedMap.Value; } catch { }
+                string ids = "";
+                for (int i = 0; i < n; i++)
+                {
+                    EHS.Interactables.NpcChallengeController c = null;
+                    try { c = list[i]; } catch { }
+                    if (c == null) continue;
+                    string id = null;
+                    try { id = c.PersistentId; } catch { }
+                    ids = ids + (id ?? "?") + ";";
+                }
+                string latch = "sel=" + (sel ?? "?") + " n=" + n + " ids=" + ids;
+                if (latch == _latch) return;
+                _latch = latch;
+
+                // 3) The dump: header + one line per challenge.
+                Vector3 pp = new Vector3(0f, 0f, 0f);
+                bool haveP = false;
+                try { haveP = Fireworks.LocalPlayerPos(out pp); } catch { }
+                Plugin.Logger.LogInfo("[DIAG] scene='" + (sel ?? "?") + "'"
+                    + " player=" + (haveP ? F(pp) : "n/a")
+                    + " challenges=" + n);
+                for (int i = 0; i < n; i++)
+                {
+                    EHS.Interactables.NpcChallengeController c = null;
+                    try { c = list[i]; } catch { continue; }
+                    if (c == null) continue;
+
+                    string id = null, nm = "?";
+                    Vector3 root = new Vector3(0f, 0f, 0f);
+                    UnityEngine.GameObject go = null;
+                    bool active = false;
+                    try { id = c.PersistentId; } catch { }
+                    try
+                    {
+                        go = c.gameObject;
+                    }
+                    catch { }
+                    if (go != null)
+                    {
+                        try { nm = go.name; active = go.activeInHierarchy; } catch { }
+                        try { root = go.transform.position; } catch { }
+                    }
+
+                    // stay-zone box (boundsTrigger collider) - the same
+                    // geometry source ProxWatch watches.
+                    Vector3 bc = new Vector3(0f, 0f, 0f);
+                    Vector3 bs = new Vector3(0f, 0f, 0f);
+                    bool haveBox = false;
+                    try { haveBox = GameDudeFix.ZoneBoxOf(c, out bc, out bs); } catch { }
+
+                    // win trigger position.
+                    string win = "win=n/a";
+                    try
+                    {
+                        EHS.TriggerDetectorLocalPlayer wt = null;
+                        try { wt = c.winTrigger; } catch { }
+                        if (wt == null) win = "winTrigger=NULL";
+                        else
+                        {
+                            try { win = "win=" + F(wt.transform.position); } catch { }
+                        }
+                    }
+                    catch { }
+
+                    // parent chain, 2 levels up.
+                    string chain = "";
+                    try
+                    {
+                        UnityEngine.Transform t = null;
+                        if (go != null) t = go.transform.parent;
+                        for (int d = 0; d < 2 && t != null; d++)
+                        {
+                            string pn = "?";
+                            try { pn = t.name; } catch { }
+                            chain = chain + (chain.Length > 0 ? "/" : "") + pn;
+                            t = t.parent;
+                        }
+                    }
+                    catch { }
+
+                    Plugin.Logger.LogInfo("[DIAG] box " + (id ?? "?")
+                        + " name='" + nm + "'" + (active ? "" : " INACTIVE")
+                        + " root=" + F(root)
+                        + (haveBox
+                            ? " box=" + F(bc) + " s(" + bs.x.ToString("F1") + ", " + bs.y.ToString("F1") + ", " + bs.z.ToString("F1") + ")"
+                            : " box=n/a")
+                        + " " + win
+                        + " parent=[" + chain + "]");
+                }
+                Plugin.Logger.LogInfo("[DIAG] dump complete (" + n + " challenges) latch='" + latch + "'");
+
+                // 4) Full-map mode: arm the ENTER/LEAVE watch for ALL
+                //    boxes (log-only). Demo mode: TotalFix already
+                //    captured the kept boxes - don't touch that.
+                try
+                {
+                    if (!DemoGate.DemoSelected())
+                    {
+                        ProxWatch.Reset();
+                        ProxWatch.Capture(list);
+                    }
+                }
+                catch { }
+            }
+            catch { }
+        }
+    }
+
     // rev15.2 Step A: trim-time spatial dump of the kept challenge boxes +
     // a 1 Hz ENTER/LEAVE proximity logger.
     //
@@ -6486,7 +4723,12 @@ namespace DemoMapSwitcher
         {
             try
             {
-                if (!DemoGate.DemoSelected()) return;
+                // rev16-diag: the demo gate is REMOVED. Tick is a no-op
+                // whenever nothing is captured (_entries empty - menus,
+                // and full maps before Diag arms it), so the gate added
+                // nothing. Full-map mode now arms the watch for ALL boxes
+                // (Diag.Poll -> Reset + Capture), so ENTER/LEAVE is
+                // logged there too - that's the diagnostic we need.
                 if (_entries.Count == 0) return;
                 Vector3 pos = new Vector3(0f, 0f, 0f);
                 if (!Fireworks.LocalPlayerPos(out pos)) return;
