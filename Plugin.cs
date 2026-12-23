@@ -7,6 +7,7 @@ using BepInEx.Configuration;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
 using Il2CppInterop.Runtime.Injection;
+using HarmonyLib;
 using UnityEngine;
 
 namespace DemoMapSwitcher
@@ -32,6 +33,7 @@ namespace DemoMapSwitcher
 
             try
             {
+                NativeMapPicker.Install();
                 ClassInjector.RegisterTypeInIl2Cpp<Behaviour>();
                 AddComponent<Behaviour>();
             }
@@ -71,6 +73,65 @@ namespace DemoMapSwitcher
         }
     }
 
+    internal static class NativeMapPicker
+    {
+        private const string DemoMapKey = "OfficialMap_TrashlandsStoryDemo";
+
+        internal static bool Installed { get; private set; }
+
+        internal static void Install()
+        {
+            var open = AccessTools.Method(typeof(EHS.MapSelectionPanel), "Open", new[]
+            {
+                typeof(MapCatalog), typeof(MapSo), typeof(Il2CppSystem.Action<MapSo>), typeof(Il2CppSystem.Action)
+            });
+            var picked = AccessTools.Method(typeof(EHS.StartGameManager), "OnMapPicked", new[] { typeof(MapSo) });
+            if (open == null || picked == null) return;
+
+            var harmony = new Harmony(Plugin.PluginGuid);
+            try
+            {
+                harmony.Patch(open, prefix: new HarmonyMethod(typeof(NativeMapPicker), nameof(AddDemoMap)));
+                harmony.Patch(picked, postfix: new HarmonyMethod(typeof(NativeMapPicker), nameof(RememberMap)));
+                Installed = true;
+            }
+            catch (Exception e)
+            {
+                harmony.UnpatchSelf();
+                Plugin.Logger.LogWarning("Could not integrate with the game map picker: " + e);
+            }
+        }
+
+        private static void AddDemoMap(MapCatalog __0)
+        {
+            try
+            {
+                if (__0 == null || !__0.TryResolve(DemoMapKey, out var demo) || demo == null) return;
+
+                var maps = __0.menuMaps;
+                if (maps == null) return;
+                for (int i = 0; i < maps.Count; i++)
+                    if (maps[i]?.PrimaryKey == DemoMapKey) return;
+
+                maps.Add(demo);
+                Plugin.Logger.LogInfo("Added The Trashlands (demo) to the game's map picker.");
+            }
+            catch (Exception e)
+            {
+                Plugin.Logger.LogWarning("Could not add the demo map to the game map picker: " + e);
+            }
+        }
+
+        private static void RememberMap(EHS.StartGameManager __instance)
+        {
+            var selected = __instance.GetSelectedMap();
+            if (selected == null || string.IsNullOrEmpty(selected.PrimaryKey)) return;
+
+            Plugin.SelectedMap.Value = selected.PrimaryKey;
+            Plugin.Logger.LogInfo("Game map picker selected " + selected.PrimaryKey);
+        }
+    }
+
     public class Behaviour : MonoBehaviour
     {
         internal static bool Visible;
@@ -95,7 +156,7 @@ namespace DemoMapSwitcher
                 if (Time.time - _lastDetect > 1f)
                 {
                     _lastDetect = Time.time;
-                    Visible = DetectNewGameScreen();
+                    Visible = !NativeMapPicker.Installed && DetectNewGameScreen();
 
                     if (!Visible)
                     {
