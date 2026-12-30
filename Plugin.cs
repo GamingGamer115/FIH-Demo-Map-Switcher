@@ -16,7 +16,7 @@ namespace DemoMapSwitcher
     {
         public const string PluginGuid = "local.gaminggamer.demomapswitcher";
         public const string PluginName = "Demo Map Switcher";
-        public const string PluginVersion = "1.2.0";
+        public const string PluginVersion = "1.2.1";
 
         internal static ManualLogSource Logger;
         internal static ConfigEntry<string> SelectedMap;
@@ -36,17 +36,45 @@ namespace DemoMapSwitcher
             // demo key so a fresh install ships with the fixes enabled;
             // their scene checks (Endcake anchor) keep them no-ops on the
             // full game's maps.
-            SelectedMap = Config.Bind("Map setting", "Map", "OfficialMap_TrashlandsStoryDemo",
-                "Key containing 'demo' enables the demo-map gameplay fixes (scene-checked; no-ops on full maps).");
+            // rev20 (mod-menu): Load() can run a SECOND time in the same
+            // domain (disable -> re-enable, no restart). Keep the existing
+            // binding instead of re-binding (this fork's double-Bind
+            // behavior is unverified); DemoGate is null-safe either way.
+            if (SelectedMap == null)
+            {
+                try
+                {
+                    SelectedMap = Config.Bind("Map setting", "Map", "OfficialMap_TrashlandsStoryDemo",
+                        "Key containing 'demo' enables the demo-map gameplay fixes (scene-checked; no-ops on full maps).");
+                }
+                catch (Exception e)
+                {
+                    Logger.LogError("Config bind failed: " + e.Message);
+                }
+            }
 
+            // rev20 (mod-menu): registration and AddComponent are INDEPENDENT
+            // steps. The fork's ClassInjector carries no "already registered"
+            // exception message in its #US heap (likely a no-op), but even
+            // if it throws on the second Load() in one domain, the component
+            // must still be added - one shared try/catch would have silently
+            // left the mod dead after a mod-menu re-enable.
             try
             {
                 ClassInjector.RegisterTypeInIl2Cpp<Behaviour>();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("RegisterTypeInIl2Cpp (second load?): " + e.Message);
+            }
+            _behaviour = null;
+            try
+            {
                 _behaviour = AddComponent<Behaviour>();
             }
             catch (Exception e)
             {
-                Logger.LogError("Could not register behaviour component: " + e);
+                Logger.LogError("Could not add behaviour component: " + e);
             }
 
             Logger.LogInfo(PluginName + " " + PluginVersion + " loaded.");
@@ -58,8 +86,10 @@ namespace DemoMapSwitcher
         // never block the rest. We clean up exactly the state this plugin
         // injected: the ticking Behaviour component, the demo card in the
         // map catalog (and its CatalogChanged subscription), the ProxWatch
-        // box entries, and the Fireworks win latch. We do NOT restore any
-        // scene objects (no such patches exist in this mod).
+        // box entries, the Fireworks win latch - and (rev20) the
+        // NpcChallengeManager event hooks, the achievements block, and the
+        // v1.2.1 cap latches. We do NOT restore any scene objects (no such
+        // patches exist in this mod).
         public override bool Unload()
         {
             bool success = true;
@@ -88,6 +118,15 @@ namespace DemoMapSwitcher
             Clean("demo card", () => DemoCard.Remove());
             Clean("proximity watch", () => ProxWatch.Reset());
             Clean("fireworks win latch", () => Fireworks.ResetUnload());
+            // rev20 (mod-menu): the mod menu's disable path calls Unload()
+            // WITHOUT a domain reload - these four must stop every code path
+            // that can still run while "disabled" (event hooks and the
+            // game-side achievement block) and clear the one-shot latches
+            // so a re-enabled plugin starts clean.
+            Clean("manager event hooks", () => GameDudeFix.ResetUnload());
+            Clean("achievements block", () => AchFix.ResetUnload());
+            Clean("slot card cap", () => SlotCap.ResetUnload());
+            Clean("credits cap", () => CreditsCap.ResetUnload());
 
             if (success)
             {
@@ -129,6 +168,12 @@ namespace DemoMapSwitcher
                     GameDudeFix.Tick();
                     CounterProbe.Tick();
                     TotalFix.Tick();
+                    // v1.2.1: cap the picker slot card + end-credits coin
+                    // totals at 10 (the scene keeps all 13). Both no-op
+                    // off the demo map and at steady state (latched);
+                    // one before/after log line each per playtest.
+                    SlotCap.Tick();
+                    CreditsCap.Tick();
                     // rev16-diag: one-shot [DIAG] spatial dump on ANY
                     // Trashlands scene (demo + full). After TotalFix so
                     // the demo dump sees the post-trim set; before
@@ -1686,6 +1731,33 @@ namespace DemoMapSwitcher
             _warned = 0; _lastHeavyFind = -999f;
         }
 
+        // rev20 (mod-menu): Unload cleanup - detach the NpcChallengeManager
+        // event hooks. They are the only code paths that can still run
+        // while the plugin is "disabled": the Completed handler fires
+        // Fireworks.Activate() and TotalFix.NoteChallengeCompleted (both
+        // pass their demo gates while the demo map is loaded) and all
+        // three handlers keep logging. Re-attach is automatic on
+        // re-enable: AttachManagerHooks sees _hookNm == null and
+        // re-subscribes on the same (or a new) manager instance. The
+        // scene latches (snap/star/zone) are deliberately NOT reset -
+        // same session, same scene; Tick() re-snaps anything that drifted
+        // on its first tick after re-enable.
+        internal static void ResetUnload()
+        {
+            try
+            {
+                if (_hookNm != null)
+                {
+                    try { if (_hookStarted != null) _hookNm.remove_ChallengeStarted(_hookStarted); } catch { }
+                    try { if (_hookCompleted != null) _hookNm.remove_ChallengeCompleted(_hookCompleted); } catch { }
+                    try { if (_hookCanceled != null) _hookNm.remove_ChallengeCanceled(_hookCanceled); } catch { }
+                }
+            }
+            catch { }
+            _hookStarted = null; _hookCompleted = null; _hookCanceled = null;
+            _hookNm = null;
+        }
+
         internal static void Tick()
         {
             try
@@ -3199,6 +3271,36 @@ namespace DemoMapSwitcher
         private static bool _setByUs;   // we (not the game) turned the block on
         private static int _warned;
 
+        // rev20 (mod-menu): Unload cleanup - release the streamer-effects
+        // achievement block if we set it. Without this, the block stays ON
+        // in the game's manager with no Tick() left to release it (disable
+        // mid-demo, or full map). If the manager isn't reachable (menus),
+        // the latch stays set and the first Tick after re-enable releases
+        // it when the gate closes - self-healing.
+        internal static void ResetUnload()
+        {
+            try
+            {
+                if (!_setByUs) return;
+                EHS.AchievementsManager m = null;
+                try { m = GetManager(); } catch { }
+                if (m == null) return; // keep the latch; next Tick self-heals
+                try
+                {
+                    m.SetBlockedByStreamerEffects(false);
+                }
+                catch (Exception e)
+                {
+                    Warn("clear block (unload)", e);
+                    return; // keep the latch; retry next Tick after re-enable
+                }
+                _setByUs = false;
+                _warned = 0;
+                Plugin.Logger.LogInfo("EndCake: achievements unblocked (mod unloaded)");
+            }
+            catch { }
+        }
+
         internal static void Tick()
         {
             try
@@ -3303,13 +3405,15 @@ namespace DemoMapSwitcher
         // With total <= TargetCoins, TrimCoins() early-returns (no
         // hidden coins, no list reassign, no re-trim loop) and the HUD
         // reads the game's own 13/13 via SyncHud.
-        private const int TargetCoins = 13;
+        internal const int TargetCoins = 13;
         private const int TargetChallenges = 5;
         // rev18: the scene keeps all 13 coins (TargetCoins), but the
         // DISPLAYED coin denominator is capped at 10 - the user's call:
         // "cap the hud at 10". The list and the collectible coins are
         // untouched; only the number the HUD text shows is capped.
-        private const int HudCoinCap = 10;
+        // v1.2.1: internal so SlotCap/CreditsCap reuse the same cap
+        // instead of duplicating the literal.
+        internal const int HudCoinCap = 10;
 
         private static EHS.CollectibleCoinsManager _coins;
         private static EHS.Interactables.NpcChallengeManager _chall;
@@ -4746,6 +4850,235 @@ namespace DemoMapSwitcher
                     Plugin.Logger.LogInfo("Prox: " + (now ? "ENTER" : "LEAVE") + " box " + e.id
                         + " player=" + F(pos) + " boxC=" + F(e.center)
                         + " dist=" + dist.ToString("F1") + "u");
+                }
+            }
+            catch { }
+        }
+    }
+
+    // --- v1.2.1: picker slot card coin cap ---
+    //
+    // The native map picker's demo slot card shows the slot's saved
+    // coin tally, so it reads "x/13" on the demo map. rev18 capped the
+    // in-game HUD (TotalFix.SyncHud) but not the card; the end-credits
+    // screen was also un-capped (CreditsCap).
+    //
+    // Display-side only: find the SaveSlotButton whose metadata is the
+    // demo map and re-push the capped values through the game's OWN
+    // formatter (SaveSlotView.SetCollectibleCount - public static,
+    // verified in the interop metadata) - the same typed-call pattern
+    // as the proven UpdateCoinText HUD push. The persisted
+    // SaveSlotMetaData is never mutated.
+    //
+    // Latch: the last CONFIRMED text, not the data pair. If the game
+    // re-inits the card text (even with unchanged data), the observed
+    // text differs from what we pushed and we re-push next tick.
+    // Steady state: one text read per second, zero writes, zero logs.
+    //
+    // Gate: demo selected AND the slot data total > the cap. Empty
+    // slots (native EMPTY_COUNT_DISPLAY) and normal 10-coin slots are
+    // never touched.
+    internal static class SlotCap
+    {
+        private static string _confirmed;
+        private static bool _logged;
+
+        // rev20 (mod-menu): Unload cleanup - clear the latches so a
+        // re-enabled plugin logs the before/after line exactly once.
+        // Functionally a no-op: Tick latches on OBSERVED text, so a stale
+        // latch self-heals the moment the game re-renders the line.
+        internal static void ResetUnload()
+        {
+            _confirmed = null;
+            _logged = false;
+        }
+
+        internal static void Tick()
+        {
+            try
+            {
+                if (!DemoGate.DemoSelected())
+                {
+                    _confirmed = null; // different map now; re-latch fresh
+                    return;
+                }
+                EHS.SaveSlotButton[] buttons;
+                try { buttons = UnityEngine.Object.FindObjectsOfType<EHS.SaveSlotButton>(true); }
+                catch { return; }
+                if (buttons == null)
+                {
+                    _confirmed = null;
+                    return;
+                }
+                for (int i = 0; i < buttons.Length; i++)
+                {
+                    try
+                    {
+                        EHS.SaveSlotButton btn = null;
+                        try { btn = buttons[i]; } catch { continue; }
+                        if (btn == null) continue;
+
+                        EHS.SaveSlotMetaData data = null;
+                        try { data = btn.Data; } catch { continue; }
+                        if (data == null) continue;
+                        if (!IsDemoSlot(data)) continue;
+
+                        int total = 0, got = 0;
+                        try { total = data.CoinsTotal; } catch { continue; }
+                        try { got = data.CoinsCollected; } catch { got = 0; }
+                        if (total <= TotalFix.HudCoinCap) continue; // nothing to cap
+
+                        EHS.SaveSlotView view = null;
+                        try { view = btn.view; } catch { continue; }
+                        if (view == null) continue;
+                        TMPro.TextMeshProUGUI text = null;
+                        try { text = view.coinsText; } catch { continue; }
+                        if (text == null) continue;
+
+                        string cur = null;
+                        try { cur = text.text; } catch { continue; }
+                        if (cur == _confirmed) continue; // already capped this text
+
+                        int cap = TotalFix.HudCoinCap;
+                        int num = got < total ? got : total;
+                        if (num > cap) num = cap;
+                        int den = total > cap ? cap : total;
+                        EHS.SaveSlotView.SetCollectibleCount(text, num, den);
+
+                        string after = null;
+                        try { after = text.text; } catch { }
+                        _confirmed = after ?? cur;
+                        if (!_logged)
+                        {
+                            _logged = true;
+                            Plugin.Logger.LogInfo("SlotCap: picker card coins '" + cur
+                                + "' -> '" + after + "' (capped at " + cap
+                                + ", slot data " + got + "/" + total + ")");
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // The demo card's metadata carries "demo" in one of its map
+        // names - the same substring rule DemoGate.DemoSelected uses
+        // on the config key.
+        private static bool IsDemoSlot(EHS.SaveSlotMetaData data)
+        {
+            string a = null, b = null, c = null;
+            try { a = data.SavedMapId; } catch { }
+            try { b = data.ResolvedMapId; } catch { }
+            try { c = data.MapDisplayName; } catch { }
+            if (a != null && a.IndexOf("demo", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (b != null && b.IndexOf("demo", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (c != null && c.IndexOf("demo", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+    }
+
+    // --- v1.2.1: end-credits coin total cap ---
+    //
+    // The end-credits screen (GameEndStatsPanel - two instances on
+    // GameEndScreenView, creditsStats + resultsOnlyStats) shows the
+    // run's coin tally straight from the live manager: "x/13" on the
+    // demo map. Rewrite "13" -> "10" IN PLACE in the coin text line -
+    // format-agnostic ("7/13" -> "7/10", "13/13" -> "10/10").
+    //
+    // Gate: demo selected AND the line contains "13". On the demo map
+    // the only 13 that can appear in that line is the total (or a
+    // fully-collected 13), and capping both is exactly what's wanted.
+    // The full map never runs this, so a larger legitimate tally can't
+    // be mangled.
+    //
+    // Latch: per-panel, the last text we left the line at. If the game
+    // rewrites the line back to the un-capped value we rewrite again
+    // next tick (self-healing). Steady state: two text reads per
+    // second, zero writes, zero logs.
+    internal static class CreditsCap
+    {
+        private class Latch
+        {
+            public EHS.GameEndStatsPanel panel;
+            public string text;
+        }
+
+        private static readonly List<Latch> _seen = new List<Latch>();
+        private static bool _logged;
+
+        // rev20 (mod-menu): Unload cleanup - see SlotCap.ResetUnload.
+        internal static void ResetUnload()
+        {
+            _seen.Clear();
+            _logged = false;
+        }
+
+        internal static void Tick()
+        {
+            try
+            {
+                if (!DemoGate.DemoSelected())
+                {
+                    _seen.Clear(); // different map now; re-latch fresh
+                    return;
+                }
+                EHS.GameEndStatsPanel[] panels;
+                try { panels = UnityEngine.Object.FindObjectsOfType<EHS.GameEndStatsPanel>(true); }
+                catch { return; }
+                if (panels == null) return;
+                for (int i = 0; i < panels.Length; i++)
+                {
+                    try
+                    {
+                        EHS.GameEndStatsPanel p = null;
+                        try { p = panels[i]; } catch { continue; }
+                        if (p == null) continue;
+
+                        TMPro.TextMeshProUGUI text = null;
+                        try { text = p.coinsCollectedText; } catch { continue; }
+                        if (text == null) continue;
+                        string cur = null;
+                        try { cur = text.text; } catch { continue; }
+                        if (cur == null || cur.Length == 0) continue;
+
+                        Latch l = null;
+                        for (int k = 0; k < _seen.Count; k++)
+                        {
+                            try { if (ReferenceEquals(_seen[k].panel, p)) { l = _seen[k]; break; } } catch { }
+                        }
+                        if (l != null && l.text == cur) continue; // already handled
+
+                        if (!cur.Contains("13"))
+                        {
+                            // No un-capped total in this line - remember
+                            // it as-is (keeps the "game rewrote it"
+                            // re-push trigger working).
+                            if (l == null)
+                            {
+                                l = new Latch { panel = p, text = cur };
+                                _seen.Add(l);
+                            }
+                            else l.text = cur;
+                            continue;
+                        }
+
+                        string next = cur.Replace("13", "10");
+                        try { text.text = next; } catch { continue; }
+                        if (l == null)
+                        {
+                            l = new Latch { panel = p, text = next };
+                            _seen.Add(l);
+                        }
+                        else l.text = next;
+                        if (!_logged)
+                        {
+                            _logged = true;
+                            Plugin.Logger.LogInfo("CreditsCap: credits coins '" + cur
+                                + "' -> '" + next + "' (capped at " + TotalFix.HudCoinCap + ")");
+                        }
+                    }
+                    catch { }
                 }
             }
             catch { }
