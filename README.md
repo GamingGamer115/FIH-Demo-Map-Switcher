@@ -2,44 +2,43 @@
 
 A mod for **Flipping Is Hard** that makes the **Trashlands (demo)** map fully playable — and stays completely inert on the full map.
 
-## Features
+## What it does
 
-- **Demo map card** — the game's own map picker gets a `Trashlands (demo)` card in the 2nd slot, right after Trashlands.
-- **Playable demo challenges** — the demo runs its 5 challenges, including **Ms. Elephant** and the star; trimmed extras are hidden so only the 5 counted boxes stay in the scene.
-- **Honest HUD** — the coin counter shows `x/10` (the demo's intended total) and the challenge counter shows `x/5`, counting up as you collect/complete them. All 13 coin objects stay in the scene.
-- **Cake ending fixed** — the star, win trigger, and stay-zone line up automatically, and the fireworks + cake celebration plays when you reach the end.
-- **Full map untouched** — on the full Trashlands map the mod detects the scene is not the demo and does nothing.
-- **Cleans up on exit** — leaving a run resets the mod so your next run starts fresh.
+- **Demo map card** — the game's own map picker gets a `Trashlands (demo)` card in the 2nd slot, right after Trashlands (styled like the Trashlands card).
+- **Working demo challenges** — the demo runs its 5 challenges, including **Ms. Elephant** and the star. Trimmed extras are hidden so only the 5 counted boxes stay in the scene.
+- **Honest HUD** — the coin counter shows `x/10` (the demo's intended total) and the challenge counter shows `x/5`, counting up as you collect/complete them. All 13 coin objects stay in the scene — the picker card and end-credits screen show `x/10` too.
+- **Mod Menu support** — enable or disable the mod at runtime, no restart needed; disabling stops everything it does
+- **Cake + fireworks ending** — the star, win trigger, and stay-zone line up automatically, and the cake/firework celebration plays when you win.
+- **Full map untouched** — on the full Trashlands map the mod detects the scene is not the demo and does nothing (verified: full map plays exactly as the game intends).
 
 ## Install
 
 1. Make sure **BepInEx** is installed — you'll see a `BepInEx` folder inside the game directory. If you don't have it yet, install BepInEx for IL2CPP first.
 2. In the game folder, go to `BepInEx\plugins\` and put the `DemoMapSwitcher` **folder** there. It should end up as:
-   BepInEx\plugins\DemoMapSwitcher\DemoMapSwitcher.dll
-3. (Optional) If you'd rather not pick the map in-game, set it in the config instead. Open `BepInEx\config\local.gaminggamer.demomapswitcher.cfg` in Notepad and set:
-   Map setting
-   Map = OfficialMap_TrashlandsStoryDemo
-Set `Map` to a non-demo value (e.g. `OfficialMap_TrashlandsStory`) to make the mod do nothing at all.
+   `BepInEx\plugins\DemoMapSwitcher\DemoMapSwitcher.dll`
+3. Launch the game.
 
-## Config
+## Usage
+
+1. Launch the game and go to the map picker.
+2. Pick the **`Trashlands (demo)`** card (2nd card, right after Trashlands).
+3. Play — finish the 5 challenges (including Ms. Elephant), grab the coins, reach the cake.
+
+## Config (optional)
 
 `BepInEx\config\local.gaminggamer.demomapswitcher.cfg`
 
 | Setting | Default | What it does |
 |---------|---------|--------------|
-| `Map` (under `Map setting`) | `OfficialMap_TrashlandsStoryDemo` | Master switch for the demo fixes. Any value containing `demo` = enabled. Set it to a non-demo value (e.g. `OfficialMap_TrashlandsStory`) to make the mod do nothing at all. The game's map picker decides which map actually loads — this setting only switches the mod's demo fixes on/off. |
+| `Map` (under `Map setting`) | `OfficialMap_TrashlandsStoryDemo` | Master switch for the demo fixes. Any value containing `demo` = enabled. Set it to a non-demo value (e.g. `OfficialMap_TrashlandsStory`) to make the mod do nothing at all. |
 
-## Usage
-
-1. Launch the game.
-2. Go to the map picker and pick the **`Trashlands (demo)`** card (2nd card, right after Trashlands).
-3. Play — finish the 5 challenges (including Ms. Elephant), grab the coins, reach the cake.
+The game's map picker decides which map actually loads — the config only switches the mod's demo fixes on/off.
 
 ---
 
 ## Advanced / troubleshooting
 
-Everything below is for digging into what's happening under the hood. You don't need any of this to just play.
+Everything below is for digging into what's happening under the hood. You don't need any of it to just play.
 
 ### Where the log lives
 
@@ -52,15 +51,18 @@ All mod activity is written to `BepInEx\LogOutput.log` (in the game folder). Eac
 | `DemoCard:` | Injecting and positioning the `Trashlands (demo)` card in the native picker. |
 | `Gate:` | Demo-scene gate checks (open on the demo map, closed on the full map). |
 | `EndCake:` | Star swap, win-trigger alignment, zone snap, fireworks/cake activation, and cache resets. |
-| `Counters:` | HUD counter trimming and counting. |
+| `Counters:` | HUD counter trimming/counting, challenge and coin trims, HUD cap, and the run-end summary. |
+| `SlotCap:` | Picker card coin cap (`x/10`). |
+| `CreditsCap:` | End-credits coin cap (`x/10`). |
 | `GameDude:` | Challenge hooks and per-tick challenge state. |
 | `AchFix:` | Achievement unblocking. |
-| `Diag:` | One-shot diagnostics: win move-test, collider parent chain, and the kept-challenge summary. |
-| `Spatial:` | One-shot geometry dump of the kept challenge boxes when the map is trimmed. |
+| `Diag:` / `Spatial:` | One-shot geometry dumps of the kept challenge boxes when the map is trimmed. |
 | `Prox:` | ENTER / LEAVE events as you cross a kept box's watch volume. |
-| `Probe:` | Stale collider-bounds recovery: deferred re-reads (`FRESH` / `STILL STALE`) and the B1/B2/B3 re-sync steps. |
 | `RunEnd:` | End-of-run counters check: HUD totals, uncollected coins, uncompleted challenges. |
 
-`CakeFix`, `GameDudeFix`, `CounterProbe`, and `TotalFix` in the order line below are internal class names, not log tags — their output appears under the `EndCake:`, `GameDude:`, and `Counters:` tags.
+### Troubleshooting
 
-If you finish a clean winning run, these tags appear in this order: `CakeFix` → `GameDudeFix` → `CounterProbe` → `TotalFix` → `AchFix`.
+- **The demo card isn't in the picker** — open `BepInEx\LogOutput.log` and look for `DemoCard:` lines; `demo map not found in catalog` means the game build doesn't ship the demo map.
+- **Mod effects showing up on the full map** — they shouldn't. Check for a `Gate:` line saying the gate is open; that would mean the scene was misdetected. Report it with the log.
+- **The cake or fireworks don't play** — open `BepInEx\LogOutput.log`, scroll to the lines around the moment you reach the cake, and look for the `EndCake:` tag to see whether the win trigger fired.
+- **HUD shows the wrong totals** — look for `Counters:` lines: the trim summary lists exactly which challenge boxes were kept vs trimmed, and the run-end `RunEnd:` block lists what was collected vs not.
